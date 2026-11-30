@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-30
+
+### Added
+- **Pure-Rust DAGMC & CAD Geometry (`llevant-cad`)**
+  - Added pure-Rust HDF5 parser (`hdf5.rs`: superblocks v0–v3, OHDR v1/v2 `OCHK`, v1/v2 group & chunked B-trees, `FAHD`/`FADB`, Deflate/Shuffle/Fletcher32) and MOAB DAGMC `.h5m` loader (`h5m.rs` with `GEOM_SENSE_2` winding reversal, material/density/graveyard tags) with zero C/C++ HDF5 or MOAB dependencies.
+  - Added binary and multi-solid ASCII STL (`stl.rs`) and OBJ (`obj.rs`) mesh loaders.
+  - Added watertight triangle `MeshSolid` (`Shape::Mesh`) with vertex welding, signed-volume normalization, manifold edge diagnostics (`WatertightReport`), Plücker ray/segment intersection, BVH proximity/normal queries, and hybrid CSG+CAD Boolean support.
+  - Added `from_dagmc` and `from_cad` Python wrappers and end-to-end tests (`test_dagmc.py`) across `llevant`, `llevant-scene`, `llevant-cli`, `llevant-py`, and Web Studio.
+- **Cross-Code OpenMC Export & Geometry Diff**
+  - Added `llevant convert --to openmc` (with `--verify`), Python `to_openmc`, and `Model.to_openmc_xml` for exporting compiled CSG geometries and materials to OpenMC XML.
+  - Added `llevant diff`, Python `diff_models`, and `Model.diff_slice` for quantitative lockstep comparison, volume/mass deltas, state-transition breakdowns, and highlighted 2D visual diff slices.
+
+### Changed
+- Bumped binary compiled-model cache `FORMAT_VERSION` from `4` to `5`.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
