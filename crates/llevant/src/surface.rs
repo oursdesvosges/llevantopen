@@ -171,6 +171,7 @@ pub enum Shape {
     Quadric(Quadric),
     Cone(Box<Cone>),
     Torus(Box<Torus>),
+    Mesh(Box<crate::mesh::MeshSolid>),
 }
 
 impl Shape {
@@ -188,6 +189,7 @@ impl Shape {
             Shape::Plane { n, d } => (dot(*n, p) - d, 1.0),
             Shape::Quadric(q) => q.eval(p),
             Shape::Torus(t) => t.eval(p),
+            Shape::Mesh(m) => return m.side(p, tol),
             Shape::Cone(c) => {
                 let (f, g) = c.q.eval(p);
                 let s = dot(c.axis, sub(p, c.apex));
@@ -231,6 +233,7 @@ impl Shape {
                 frame: tor.frame.compose(t),
                 ..**tor
             })),
+            Shape::Mesh(m) => Shape::Mesh(Box::new(m.transformed(t))),
         }
     }
 }
@@ -275,6 +278,7 @@ impl Shape {
                 }
             }
             Shape::Torus(_) => Side::On,
+            Shape::Mesh(m) => m.side_over(b, tol),
         }
     }
 }
@@ -307,6 +311,7 @@ impl Shape {
                 }
                 t.frame.apply_dir_inv(g)
             }
+            Shape::Mesh(m) => m.normal(p),
         }
     }
 
@@ -337,6 +342,7 @@ impl Shape {
                 }
             }
             Shape::Torus(t) => t.crossings(o, d, lo, hi, &mut push),
+            Shape::Mesh(m) => m.crossings(o, d, lo, hi, out),
         }
     }
 }

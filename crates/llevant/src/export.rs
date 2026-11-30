@@ -393,7 +393,10 @@ impl Model {
                 Some(Fill::Lattice(l)) => FILL_LATTICE | l,
             };
             let mut flags = 0;
-            if c.unsupported.is_some() {
+            let uses_mesh =
+                crate::expr::leaves(&self.code[c.code_start..c.code_start + c.code_len as usize])
+                    .any(|(s, _)| matches!(self.shapes[s as usize], Shape::Mesh(_)));
+            if c.unsupported.is_some() || uses_mesh {
                 flags |= CELL_UNSUPPORTED;
             }
             if c.imp_zero {
@@ -614,7 +617,7 @@ fn export_shape(s: &Shape, e: &mut Export) {
 /// Number of values of a shape in [`Export::shape_data`].
 pub fn shape_len(s: &Shape) -> usize {
     match s {
-        Shape::Plane { .. } => 4,
+        Shape::Plane { .. } | Shape::Mesh(_) => 4,
         Shape::Quadric(_) => 13,
         Shape::Cone(_) => 19,
         Shape::Torus(_) => 16,
@@ -635,6 +638,11 @@ pub fn shape_data(s: &Shape) -> (u32, Vec<f64>) {
         Shape::Plane { n, d: off } => {
             d.extend_from_slice(n);
             d.push(*off);
+            SHAPE_PLANE
+        }
+        Shape::Mesh(_) => {
+            // Cells referencing Shape::Mesh are flagged CELL_UNSUPPORTED for GPU export.
+            d.extend_from_slice(&[0.0, 0.0, 1.0, 0.0]);
             SHAPE_PLANE
         }
         Shape::Quadric(q) => {

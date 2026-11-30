@@ -1,0 +1,21 @@
+[package]
+name = "llevant-cad"
+description = "Pure-Rust DAGMC (.h5m), STL, and Wavefront OBJ surface-mesh reader for llevant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = false
+
+[lib]
+name = "llevant_cad"
+crate-type = ["lib"]
+
+[dependencies]
+flate2 = { workspace = true }
+
+[lints]
+workspace = true

@@ -575,6 +575,26 @@ impl Model {
                     });
                     exported_shapes.push(ExportedShape::Single { sid });
                 }
+                Shape::Mesh(m) => {
+                    let sid = next_surf_id;
+                    next_surf_id += 1;
+                    warnings.push(format!(
+                        "surface {orig_sid} is a DAGMC faceted mesh ({} triangles); exporting bounding sphere placeholder instead of exact mesh",
+                        m.triangles.len()
+                    ));
+                    let c = m.bbox.center();
+                    let dx = m.bbox.hi[0] - c[0];
+                    let dy = m.bbox.hi[1] - c[1];
+                    let dz = m.bbox.hi[2] - c[2];
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+                    openmc_surfaces.push(OpenMcSurfaceSpec {
+                        id: sid,
+                        stype: "sphere",
+                        coeffs: vec![c[0], c[1], c[2], r],
+                        boundary,
+                    });
+                    exported_shapes.push(ExportedShape::Single { sid });
+                }
             }
         }
 

@@ -474,6 +474,19 @@ impl Model {
     ) -> Result<Model> {
         let t = Instant::now();
         let path = path.as_ref();
+        if llevant_cad::is_cad_path(path) {
+            let cad = llevant_cad::read_cad_file(path).map_err(|e| match e {
+                llevant_cad::CadError::Io { path, source } => Error::Io { path, source },
+                other => Error::Invalid(other.to_string()),
+            })?;
+            let read = t.elapsed().as_secs_f64();
+            let (builder, warnings) =
+                crate::builder::cad_model_to_builder(&cad, opts.tolerance.max(1e-7))?;
+            let mut m = builder.build(opts)?;
+            m.push_input_warnings(warnings);
+            m.timings.insert(0, ("read", read));
+            return Ok(m);
+        }
         let (bytes, format, warnings) = read_input_with_meta(path)?;
         let read = t.elapsed().as_secs_f64();
         let none = Progress::new();
@@ -494,6 +507,15 @@ impl Model {
     /// Compile the bytes of an MCNP input (read as UTF-8, invalid sequences
     /// replaced), with `progress` as [`Model::load`].
     pub fn compile(input: &[u8], opts: &Options, progress: Option<&Progress>) -> Result<Model> {
+        if llevant_cad::is_cad_bytes(input) {
+            let cad = llevant_cad::read_cad_bytes(input, None)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let (builder, warnings) =
+                crate::builder::cad_model_to_builder(&cad, opts.tolerance.max(1e-7))?;
+            let mut m = builder.build(opts)?;
+            m.push_input_warnings(warnings);
+            return Ok(m);
+        }
         let none = Progress::new();
         let progress = progress.unwrap_or(&none);
         let (mut m, _) = Model::compile_steps_with_meta(input, None, opts, progress, 7, None)?;
@@ -535,6 +557,9 @@ impl Model {
         opts: &Options,
         progress: Option<&Progress>,
     ) -> Result<Model> {
+        if llevant_cad::is_cad_bytes(input) {
+            return Model::compile(input, opts, progress);
+        }
         let none = Progress::new();
         Ok(
             Model::compile_steps_with_meta(input, None, opts, progress.unwrap_or(&none), 6, None)?

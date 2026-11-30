@@ -1027,6 +1027,13 @@ pub fn contract_leaf(shape: &Shape, want_pos: bool, b: Aabb) -> Aabb {
             local.hi[t.axis as usize] = t.b;
             b.intersect(&local.transformed(&t.frame.inverse()))
         }
+        Shape::Mesh(m) => {
+            if want_pos {
+                b
+            } else {
+                b.intersect(&m.bbox)
+            }
+        }
     }
 }
 

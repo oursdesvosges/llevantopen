@@ -123,6 +123,37 @@ impl Store {
     ) -> Result<Staged> {
         let none = Progress::new();
         let progress = progress.unwrap_or(&none);
+        if llevant::is_cad_path(path) {
+            progress.set_stage("reading");
+            let t = Instant::now();
+            let raw = fs::read(path).map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let read = t.elapsed().as_secs_f64();
+            let entry = self.dir.as_ref().map(|d| d.join(key(&raw, opts)));
+            drop(raw);
+            if let Some(e) = &entry {
+                progress.set_stage("cache");
+                if let Some(mut m) = read_entry(e) {
+                    m.timings_mut().insert(0, ("read", read));
+                    self.remember(path, e);
+                    return Ok(Staged {
+                        changed: base.map(|b| Changed::between(b, &m)),
+                        model: Arc::new(m),
+                        entry: None,
+                        path: path.to_path_buf(),
+                    });
+                }
+            }
+            let m = Model::load(path, opts, Some(progress))?;
+            return Ok(Staged {
+                changed: base.map(|b| Changed::between(b, &m)),
+                model: Arc::new(m),
+                entry,
+                path: path.to_path_buf(),
+            });
+        }
         progress.set_stage("reading");
         let read_input = || {
             let t = Instant::now();

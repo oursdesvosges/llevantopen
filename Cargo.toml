@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/llevant", "crates/llevant-scene", "crates/llevant-render", "crates/llevant-cli", "crates/llevant-gpu", "crates/llevant-py", "crates/llevant-viewer", "crates/llevant-openmc", "crates/llevant-tripoli", "crates/llevant-dragon", "tools/mcnp-oracle", "tools/bench"]
+members = ["crates/llevant", "crates/llevant-scene", "crates/llevant-render", "crates/llevant-cli", "crates/llevant-gpu", "crates/llevant-py", "crates/llevant-viewer", "crates/llevant-cad", "crates/llevant-openmc", "crates/llevant-tripoli", "crates/llevant-dragon", "tools/mcnp-oracle", "tools/bench"]
 # The MCNP oracle needs a local MCNP install and the GPU renderer a GPU (and wgpu
 # builds slowly), so keep them out of the default set:
 # `cargo test` / `cargo clippy` stay self-contained. The CLI is light and in it.
-default-members = ["crates/llevant-openmc", "crates/llevant-tripoli", "crates/llevant-dragon", "crates/llevant", "crates/llevant-scene", "crates/llevant-render", "crates/llevant-cli"]
+default-members = ["crates/llevant-cad", "crates/llevant-openmc", "crates/llevant-tripoli", "crates/llevant-dragon", "crates/llevant", "crates/llevant-scene", "crates/llevant-render", "crates/llevant-cli"]
 
 [workspace.package]
 version = "0.2.0"
@@ -21,8 +21,10 @@ readme = "README.md"
 aci-tallies = "0.1.0"
 aci-tallies-geom = { version = "0.1.0", default-features = false }
 blake3 = "1.8"
+flate2 = "1"
 # The workspace's own crates: published together, at the workspace's version.
 llevant = { version = "0.2.0", path = "crates/llevant" }
+llevant-cad = { version = "0.2.0", path = "crates/llevant-cad" }
 llevant-cli = { version = "0.2.0", path = "crates/llevant-cli" }
 llevant-dragon = { version = "0.2.0", path = "crates/llevant-dragon" }
 llevant-gpu = { version = "0.2.0", path = "crates/llevant-gpu" }

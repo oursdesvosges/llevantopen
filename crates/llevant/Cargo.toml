@@ -19,6 +19,7 @@ bench = []
 [dependencies]
 bitcode = { version = "0.6.9", features = ["serde"] }
 blake3 = { workspace = true, features = ["rayon"] }
+llevant-cad.workspace = true
 llevant-dragon.workspace = true
 llevant-openmc.workspace = true
 llevant-tripoli.workspace = true

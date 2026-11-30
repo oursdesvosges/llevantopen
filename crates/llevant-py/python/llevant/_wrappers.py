@@ -439,3 +439,64 @@ def diff_models(
         rep["plots"] = plot_files
         (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     return rep
+
+
+def _load_cad_with_suffixes(
+    source: Union[str, os.PathLike[str]],
+    suffixes: tuple[str, ...],
+    kind: str,
+    *,
+    tolerance: float,
+    world_half_size: float,
+    grid: Literal["auto", "always", "off"],
+) -> Model:
+    """Validate CAD file suffix and compile via pure-Rust :func:`load`."""
+    path = Path(source)
+    if path.suffix.lower() not in suffixes:
+        expected = ", ".join(suffixes)
+        raise ValueError(
+            f"Expected a {kind} file ({expected}), got {path.name!r}."
+        )
+    return load(
+        path,
+        tolerance=tolerance,
+        world_half_size=world_half_size,
+        grid=grid,
+    )
+
+
+def from_dagmc(
+    source: Union[str, os.PathLike[str]],
+    *,
+    tolerance: float = 1e-8,
+    world_half_size: float = 1e6,
+    grid: Literal["auto", "always", "off"] = "auto",
+) -> Model:
+    """Load a pure-Rust MOAB DAGMC ``.h5m`` geometry file into a :class:`Model`."""
+    return _load_cad_with_suffixes(
+        source,
+        (".h5m",),
+        "DAGMC",
+        tolerance=tolerance,
+        world_half_size=world_half_size,
+        grid=grid,
+    )
+
+
+def from_cad(
+    source: Union[str, os.PathLike[str]],
+    *,
+    tolerance: float = 1e-8,
+    world_half_size: float = 1e6,
+    grid: Literal["auto", "always", "off"] = "auto",
+) -> Model:
+    """Load a DAGMC (``.h5m``), STL (``.stl``), or OBJ (``.obj``) mesh model."""
+    return _load_cad_with_suffixes(
+        source,
+        (".h5m", ".stl", ".obj"),
+        "CAD",
+        tolerance=tolerance,
+        world_half_size=world_half_size,
+        grid=grid,
+    )
+

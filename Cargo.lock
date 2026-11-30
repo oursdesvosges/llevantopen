@@ -2055,6 +2055,7 @@ version = "0.2.0"
 dependencies = [
  "bitcode",
  "blake3",
+ "llevant-cad",
  "llevant-dragon",
  "llevant-openmc",
  "llevant-tripoli",
@@ -2081,6 +2082,13 @@ dependencies = [
  "rayon",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "llevant-cad"
+version = "0.2.0"
+dependencies = [
+ "flate2",
 ]
 
 [[package]]

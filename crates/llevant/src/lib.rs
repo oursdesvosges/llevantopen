@@ -40,6 +40,7 @@ pub mod instance;
 mod intern;
 mod lattice;
 mod lp;
+pub mod mesh;
 mod model;
 mod openmc_export;
 mod progress;
@@ -77,8 +78,8 @@ pub use migjorn;
 
 pub use bbox::Aabb;
 pub use builder::{
-    BuilderCell, BuilderFill, BuilderMaterial, BuilderSurface, CsExpr, ModelBuilder, SourceFormat,
-    SourceSpan, SurfaceBoundary,
+    cad_model_to_builder, BuilderCell, BuilderFill, BuilderMaterial, BuilderSurface, CsExpr,
+    ModelBuilder, SourceFormat, SourceSpan, SurfaceBoundary,
 };
 pub use classify::{Classification, Depth, Label, Status, Step};
 pub use error::{Error, Result};
@@ -89,6 +90,10 @@ pub use fingerprint::{
 pub use hit::{Ghost, Hits, Veils, Visibility, NO_CELL, NO_HIT};
 pub use instance::{ElementRange, Instances, NO_BIN};
 pub use lattice::{Element, Lattice, Target};
+pub use llevant_cad::{
+    is_cad_path, read_cad_file, CadError, CadFormat, CadMesh, CadModel, CadVolume,
+};
+pub use mesh::{MeshSolid, WatertightReport};
 pub use model::{
     read_input_bytes, read_input_with_warnings, translate_input_bytes, Cell, Diagnostic, Fill,
     GridMode, Model, Options, Scope, Stats, Subject, SurfaceId, Unit,

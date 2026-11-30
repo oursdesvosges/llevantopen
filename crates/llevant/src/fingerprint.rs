@@ -196,6 +196,7 @@ const T_PLANE: u8 = 1;
 const T_QUADRIC: u8 = 2;
 const T_CONE: u8 = 3;
 const T_TORUS: u8 = 4;
+const T_MESH: u8 = 5;
 const T_NODE: u8 = 10;
 const T_PROGRAM: u8 = 11;
 const T_CELL: u8 = 12;
@@ -338,6 +339,18 @@ impl Hashing {
                 self.values(&mut h, &center);
                 self.values(&mut h, &axis.map(|x| g * x));
                 self.values(&mut h, &[t.a, t.b, t.c]);
+                (Digest(*h.finalize().as_bytes()), false)
+            }
+            Shape::Mesh(m) => {
+                let mut h = self.hasher(T_MESH);
+                h.update(&(m.triangles.len() as u64).to_le_bytes());
+                self.values(&mut h, &m.bbox.lo);
+                self.values(&mut h, &m.bbox.hi);
+                for tri in &m.triangles {
+                    for &vi in tri {
+                        self.values(&mut h, &m.vertices[vi as usize]);
+                    }
+                }
                 (Digest(*h.finalize().as_bytes()), false)
             }
         }
