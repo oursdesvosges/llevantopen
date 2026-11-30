@@ -135,6 +135,109 @@ fn _dragon_to_mcnp(py: Python<'_>, text: &str) -> PyResult<String> {
         .map_err(|e| invalid(e.to_string()))
 }
 
+/// Quantitatively compare two compiled models using lockstep sampling and optional volume grids.
+#[pyfunction]
+#[pyo3(signature = (
+    model_a,
+    model_b,
+    *,
+    by = "material",
+    region = None,
+    samples = 50_000,
+    seed = 1,
+    h = None,
+    probes = llevant::DEFAULT_PROBES,
+))]
+#[allow(clippy::too_many_arguments)]
+fn _diff_models(
+    py: Python<'_>,
+    model_a: &Model,
+    model_b: &Model,
+    by: &str,
+    region: Option<&Bound<'_, PyAny>>,
+    samples: usize,
+    seed: u64,
+    h: Option<f64>,
+    probes: usize,
+) -> PyResult<Py<pyo3::types::PyDict>> {
+    let diff_by = convert::diff_by(by)?;
+    let reg = region.map(convert::region).transpose()?;
+    if let Some(spacing) = h {
+        if !(spacing > 0.0 && spacing.is_finite()) {
+            return Err(invalid("h must be positive"));
+        }
+    }
+    let opts = llevant_scene::diff::DiffOptions {
+        region: reg,
+        by: diff_by,
+        samples,
+        seed,
+        density_rel_tol: 1e-4,
+        h,
+        probes: probes.max(2),
+    };
+    let ma = &model_a.inner;
+    let mb = &model_b.inner;
+    let rep = py
+        .detach(|| llevant_scene::diff::diff_models(ma, mb, &opts))
+        .map_err(convert::err)?;
+
+    let out = pyo3::types::PyDict::new(py);
+    out.set_item("by", by.to_ascii_lowercase())?;
+    out.set_item("region", convert::bbox(&rep.region))?;
+    out.set_item("total_samples", rep.total_samples)?;
+    out.set_item("skipped_on_surface", rep.skipped_on_surface)?;
+    out.set_item("matching", rep.matching)?;
+    out.set_item("differing", rep.differing)?;
+    out.set_item("agreement_pct", rep.agreement_pct)?;
+    out.set_item("diff_bbox", rep.diff_bbox.as_ref().and_then(convert::bbox))?;
+
+    let trans = pyo3::types::PyList::empty(py);
+    for t in rep.transitions.into_iter().take(20) {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("state_a", t.state_a)?;
+        d.set_item("state_b", t.state_b)?;
+        d.set_item("count", t.count)?;
+        d.set_item("fraction", t.fraction)?;
+        d.set_item("est_volume_cm3", t.est_volume_cm3)?;
+        d.set_item("sample_point", convert::xyz(t.sample_point))?;
+        trans.append(d)?;
+    }
+    out.set_item("transitions", trans)?;
+
+    let deltas = pyo3::types::PyList::empty(py);
+    for g in rep.volume_deltas {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("id", g.id)?;
+        d.set_item("name", g.name)?;
+        d.set_item("vol_a", g.vol_a)?;
+        d.set_item("vol_b", g.vol_b)?;
+        d.set_item("delta_vol", g.delta_vol)?;
+        d.set_item("sigma", g.sigma)?;
+        d.set_item("mass_a_g", g.mass_a_g)?;
+        d.set_item("mass_b_g", g.mass_b_g)?;
+        d.set_item("delta_mass_g", g.delta_mass_g)?;
+        deltas.append(d)?;
+    }
+    out.set_item("volume_deltas", deltas)?;
+
+    let da = pyo3::types::PyDict::new(py);
+    da.set_item("gaps", rep.defects_a.gap_count)?;
+    da.set_item("gap_volume", rep.defects_a.gap_volume)?;
+    da.set_item("overlaps", rep.defects_a.overlap_count)?;
+    da.set_item("overlap_volume", rep.defects_a.overlap_volume)?;
+    out.set_item("defects_a", da)?;
+
+    let db = pyo3::types::PyDict::new(py);
+    db.set_item("gaps", rep.defects_b.gap_count)?;
+    db.set_item("gap_volume", rep.defects_b.gap_volume)?;
+    db.set_item("overlaps", rep.defects_b.overlap_count)?;
+    db.set_item("overlap_volume", rep.defects_b.overlap_volume)?;
+    out.set_item("defects_b", db)?;
+
+    Ok(out.unbind())
+}
+
 /// Use `n` worker threads for every query from now on. Only possible
 /// before the first query (the thread pool is made once).
 #[pyfunction]
@@ -175,6 +278,7 @@ fn _llevant(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_read_openmc_plots, m)?)?;
     m.add_function(wrap_pyfunction!(_tripoli_to_mcnp, m)?)?;
     m.add_function(wrap_pyfunction!(_dragon_to_mcnp, m)?)?;
+    m.add_function(wrap_pyfunction!(_diff_models, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     m.add_class::<Model>()?;

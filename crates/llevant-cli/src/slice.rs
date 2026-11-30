@@ -131,7 +131,7 @@ impl SliceArgs {
     }
 }
 
-fn parse_plane(s: &str) -> Result<(Axis, f64), String> {
+pub(crate) fn parse_plane(s: &str) -> Result<(Axis, f64), String> {
     let (a, v) = s
         .split_once('=')
         .ok_or_else(|| format!("--plane: expected x=…, y=… or z=…, got `{s}`"))?;

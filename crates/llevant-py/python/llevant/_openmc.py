@@ -12,7 +12,16 @@ from typing import Any, Literal, Optional, Sequence, Union
 
 import numpy as np
 
-from ._llevant import Field, Model, _translate_path, _translate_text, from_text, load
+from ._llevant import (
+    Field,
+    LlevantError,
+    Model,
+    _diff_models,
+    _translate_path,
+    _translate_text,
+    from_text,
+    load,
+)
 
 _INPUT_SUFFIXES = (
     ".xml",
@@ -82,6 +91,64 @@ def to_mcnp(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(mcnp, encoding="utf-8")
     return mcnp
+
+
+def to_openmc(
+    source: Union[Model, str, os.PathLike[str]],
+    *,
+    output: Optional[Union[str, os.PathLike[str]]] = None,
+    verify: bool = False,
+) -> str:
+    """Export an MCNP, OpenMC, TRIPOLI-4, DRAGON5, or compiled ``Model`` to OpenMC XML.
+
+    :param source: A compiled :class:`Model`, file path / OpenMC directory, or raw text.
+    :param output: Optional XML file path (or directory, writing ``model.xml`` inside it).
+    :param verify: If ``True``, re-compile the exported XML and verify >= 99.9% geometric agreement.
+    """
+    if isinstance(source, Model):
+        m = source
+    elif isinstance(source, os.PathLike):
+        m = load(source)
+    elif isinstance(source, str):
+        stripped = source.lstrip()
+        looks_like_path = (
+            "\n" not in source
+            and len(source) <= 4096
+            and (
+                os.path.exists(source)
+                or (
+                    not stripped.startswith("<")
+                    and any(source.lower().endswith(ext) for ext in _INPUT_SUFFIXES)
+                )
+            )
+        )
+        m = load(source) if looks_like_path else from_text(source)
+    else:
+        raise TypeError("source must be a Model, path, or string of input text")
+
+    xml, _warnings = m.to_openmc_xml()
+    if output is not None:
+        out_str = os.fspath(output)
+        out_path = Path(output)
+        if out_path.is_dir() or out_str.endswith(("/", "\\")):
+            out_path = out_path / "model.xml"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(xml, encoding="utf-8")
+
+    if verify:
+        re_m = from_text(xml)
+        err_diags = [str(d) for d in re_m.diagnostics if d.subject != "input"]
+        if err_diags:
+            raise LlevantError(
+                f"OpenMC export verification failed with {len(err_diags)} diagnostics: {err_diags[0]}"
+            )
+        rep = _diff_models(m, re_m, by="material", samples=10_000)
+        if float(rep["agreement_pct"]) < 99.9:
+            raise LlevantError(
+                f"OpenMC export verification agreement {rep['agreement_pct']:.3f}% < 99.9% "
+                f"({rep['differing']} differing points)"
+            )
+    return xml
 
 
 def from_openmc(

@@ -49,9 +49,11 @@ from ._openmc import (
     openmc_tallies,
     read_openmc_tally,
     to_mcnp,
+    to_openmc,
 )
 from ._wrappers import (
     check_report,
+    diff_models,
     dragon_to_mcnp,
     from_dragon,
     from_tripoli,
@@ -105,6 +107,7 @@ __all__ = [
     "Volumes",
     "check_report",
     "diagnose_lost_particles",
+    "diff_models",
     "dragon_to_mcnp",
     "export_openmc_tally_csv",
     "from_dragon",
@@ -121,6 +124,7 @@ __all__ = [
     "set_threads",
     "threads",
     "to_mcnp",
+    "to_openmc",
     "tripoli_to_mcnp",
     "view",
 ]

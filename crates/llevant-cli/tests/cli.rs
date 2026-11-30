@@ -1429,3 +1429,102 @@ fn quiet_log_format_json_parse_errors_and_summary_json() {
     assert_eq!(cv["verified"], true);
     assert!(cv["mcnp"].as_str().is_some());
 }
+
+#[test]
+fn convert_to_openmc_verifies_cask() {
+    let cask = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/cask.i");
+    let out_xml = tmp("cask_exported.xml");
+    let o = llevant(&[
+        "--quiet",
+        "convert",
+        cask.to_str().unwrap(),
+        "--to",
+        "openmc",
+        "--verify",
+        "--format",
+        "json",
+        "-o",
+        out_xml.to_str().unwrap(),
+    ]);
+    assert!(
+        o.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["target"], "openmc");
+    assert_eq!(v["verified"], true);
+    assert!(v["agreement_pct"].as_f64().unwrap() >= 99.9);
+    assert!(out_xml.is_file());
+
+    // Diff original MCNP vs exported OpenMC XML via `llevant diff`
+    let d = llevant(&[
+        "--quiet",
+        "diff",
+        cask.to_str().unwrap(),
+        out_xml.to_str().unwrap(),
+        "--samples",
+        "4000",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        d.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&d.stdout),
+        String::from_utf8_lossy(&d.stderr)
+    );
+    let dv: serde_json::Value = serde_json::from_str(&stdout(&d)).unwrap();
+    assert_eq!(dv["agreement_pct"], 100.0);
+}
+
+#[test]
+fn diff_modified_models_writes_plots_and_exits_one() {
+    let a = tmp("diff_pin_a.i");
+    let b = tmp("diff_pin_b.i");
+    std::fs::write(
+        &a,
+        "Pin A\n1 1 -10.0 -1 imp:n=1\n2 2 -1.0 1 -2 imp:n=1\n9 0 2 imp:n=0\n\n1 so 1.0\n2 so 4.0\n\nm1 92235.80c 1.0\nm2 1001.80c 2 8016.80c 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        "Pin B\n1 1 -10.0 -1 imp:n=1\n2 2 -1.0 1 -2 imp:n=1\n9 0 2 imp:n=0\n\n1 s 1.2 0 0 1.0\n2 so 4.0\n\nm1 92235.80c 1.0\nm2 1001.80c 2 8016.80c 1\n",
+    )
+    .unwrap();
+
+    let plots_dir = tmp("diff_plots_bundle");
+    let _ = std::fs::remove_dir_all(&plots_dir);
+    let single_png = tmp("diff_single_slice.png");
+    let o = llevant(&[
+        "--quiet",
+        "diff",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        "--samples",
+        "4000",
+        "--h",
+        "0.5",
+        "--plane",
+        "z=0",
+        "-o",
+        single_png.to_str().unwrap(),
+        "--plots",
+        plots_dir.to_str().unwrap(),
+        "--px",
+        "120",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(v["differing"].as_u64().unwrap() > 0);
+    assert!(v["agreement_pct"].as_f64().unwrap() < 100.0);
+    assert!(single_png.is_file());
+    assert!(plots_dir.join("diff_xy.png").is_file());
+    assert!(plots_dir.join("diff_xz.png").is_file());
+    assert!(plots_dir.join("diff_yz.png").is_file());
+    assert!(plots_dir.join("report.json").is_file());
+    assert!(plots_dir.join("report.md").is_file());
+}

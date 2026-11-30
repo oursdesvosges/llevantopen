@@ -246,6 +246,19 @@ pub fn grid(s: &str) -> PyResult<GridMode> {
     )
 }
 
+pub fn diff_by(s: &str) -> PyResult<llevant_scene::diff::DiffBy> {
+    use llevant_scene::diff::DiffBy;
+    choice(
+        s,
+        "by",
+        &[
+            ("material", DiffBy::Material),
+            ("cell", DiffBy::Cell),
+            ("label", DiffBy::Label),
+        ],
+    )
+}
+
 /// Status names, indexed by [`status_code`].
 pub const STATUS_NAMES: [&str; 6] = [
     "inside",

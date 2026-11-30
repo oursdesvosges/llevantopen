@@ -215,6 +215,36 @@ impl Image {
         }
     }
 
+    /// A highlighted visual geometry diff slice of `model_a` vs `model_b`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_slice(
+        model_a: &llevant::Model,
+        model_b: Arc<llevant::Model>,
+        looks_b: &Looks,
+        s: Slice,
+        tr_a: &llevant::Tracing,
+        tr_b: llevant::Tracing,
+        by: llevant_scene::diff::DiffBy,
+        outline: Option<colours::Outlines>,
+    ) -> Image {
+        let ids_a = s.pixels(tr_a);
+        let ids_b = s.pixels(&tr_b);
+        let (rgb, _) = llevant_render::diff::diff_slice_rgb(
+            model_a, &model_b, &s, tr_a, &ids_a, &tr_b, &ids_b, looks_b, by, 1e-4, outline,
+        );
+        let table = LabelTable::new(model_b.clone(), tr_b.labels);
+        let cells = table.cell(&ids_b);
+        Image {
+            width: s.nx,
+            height: s.ny,
+            rgb,
+            cells,
+            labels: Some((table, ids_b)),
+            source: Source::Slice(s),
+            png: PyOnceLock::new(),
+        }
+    }
+
     /// A CPU render: the hits and their image.
     pub fn render(
         model: Arc<llevant::Model>,

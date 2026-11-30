@@ -25,6 +25,7 @@
 //! stays read-only. Drawing (colours, scales, shading) is `llevant-render`.
 
 pub mod bounds;
+pub mod diff;
 pub mod field;
 pub mod hiding;
 pub mod index;

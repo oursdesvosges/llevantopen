@@ -54,6 +54,7 @@
 //! ```
 
 pub mod colours;
+pub mod diff;
 pub mod field;
 pub mod ghost;
 pub mod labels;

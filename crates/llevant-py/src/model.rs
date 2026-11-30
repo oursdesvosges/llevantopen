@@ -720,6 +720,83 @@ impl Model {
         img.map_err(err)
     }
 
+    /// Export this compiled geometry and its materials as `(xml, warnings)` in
+    /// OpenMC `<model>` XML format.
+    fn to_openmc_xml(&self, py: Python<'_>) -> (String, Vec<String>) {
+        let m = &self.inner;
+        let exported = py.detach(|| m.to_openmc_xml());
+        (exported.xml, exported.warnings)
+    }
+
+    /// Render a highlighted 2D visual diff slice comparing this model against `other`.
+    #[pyo3(signature = (
+        other,
+        *,
+        x = None,
+        y = None,
+        z = None,
+        region = None,
+        width = 800,
+        by = "material",
+        outline = true,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn diff_slice(
+        &self,
+        py: Python<'_>,
+        other: &Model,
+        x: Option<f64>,
+        y: Option<f64>,
+        z: Option<f64>,
+        region: Option<&Bound<'_, PyAny>>,
+        width: usize,
+        by: &str,
+        outline: bool,
+    ) -> PyResult<Image> {
+        let diff_by = convert::diff_by(by)?;
+        let (axis, at) = match (x, y, z) {
+            (Some(v), None, None) => (llevant::Axis::X, v),
+            (None, Some(v), None) => (llevant::Axis::Y, v),
+            (None, None, Some(v)) => (llevant::Axis::Z, v),
+            _ => return Err(invalid("give one of x=, y= or z=")),
+        };
+        if width == 0 {
+            return Err(invalid("width must be positive"));
+        }
+        let reg = match region {
+            Some(r) => convert::region(r)?,
+            None => {
+                let ea = self.inner.extent(Scope::Problem, 64);
+                let eb = other.inner.extent(Scope::Problem, 64);
+                let u = ea.union(&eb);
+                if !u.is_finite() || u.is_empty() {
+                    return Err(invalid("could not find shared model extent; pass region="));
+                }
+                u
+            }
+        };
+        let s = Slice::axis(axis, at, &reg, width);
+        let ma = &self.inner;
+        let mb = &other.inner;
+        let looks_b = other.looks();
+        let out = outline.then_some(llevant_render::colours::Outlines::Cell);
+        let img = py.detach(|| {
+            let tra = ma.slice(&s, Depth::All)?;
+            let trb = mb.slice(&s, Depth::All)?;
+            Ok::<Image, llevant::Error>(Image::diff_slice(
+                ma,
+                mb.clone(),
+                &looks_b,
+                s,
+                &tra,
+                trb,
+                diff_by,
+                out,
+            ))
+        });
+        img.map_err(err)
+    }
+
     /// 3D view: the first visible cell along each pixel's ray, shaded.
     ///
     /// The camera looks along `direction` and frames `region` (default:

@@ -41,6 +41,7 @@ mod intern;
 mod lattice;
 mod lp;
 mod model;
+mod openmc_export;
 mod progress;
 mod recompile;
 pub mod reference;
@@ -92,6 +93,7 @@ pub use model::{
     read_input_bytes, read_input_with_warnings, translate_input_bytes, Cell, Diagnostic, Fill,
     GridMode, Model, Options, Scope, Stats, Subject, SurfaceId, Unit,
 };
+pub use openmc_export::OpenMcExport;
 pub use progress::Progress;
 pub use recompile::Changed;
 pub use saved::{ENGINE_HASH, FORMAT_VERSION};

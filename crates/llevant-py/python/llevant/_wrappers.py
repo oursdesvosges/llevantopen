@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional, Sequence, Union
 
 from ._llevant import (
     Model,
+    _diff_models,
     _dragon_to_mcnp,
     _read_openmc_plots,
     _tripoli_to_mcnp,
@@ -363,3 +364,78 @@ def mass_balance(
             for g in groups
         ],
     }
+
+
+def _ensure_model(src: Union[Model, str, os.PathLike[str]]) -> Model:
+    if isinstance(src, Model):
+        return src
+    if isinstance(src, (str, os.PathLike)):
+        return load(src)
+    raise TypeError("expected a Model or input path")
+
+
+def diff_models(
+    model_a: Union[Model, str, os.PathLike[str]],
+    model_b: Union[Model, str, os.PathLike[str]],
+    *,
+    by: Literal["material", "cell", "label"] = "material",
+    region: Optional[Any] = None,
+    samples: int = 50_000,
+    seed: int = 1,
+    h: Optional[float] = None,
+    probes: int = 12,
+    plots: Optional[Union[str, os.PathLike[str]]] = None,
+    px: int = 800,
+) -> dict[str, Any]:
+    """Compare two geometry models quantitatively and optionally write highlighted slice plots.
+
+    :param model_a: Reference :class:`Model` or path.
+    :param model_b: Candidate :class:`Model` or path.
+    :param by: Comparison level: ``"material"``, ``"cell"``, or ``"label"``.
+    :param region: Optional bounding box to sample.
+    :param samples: Number of deterministic stratified 3D sample points.
+    :param seed: Deterministic sampling seed.
+    :param h: Optional ``VolumeGrid`` line spacing (cm) to compute volume/mass deltas & defect counts.
+    :param probes: Probe count when ``h`` is supplied.
+    :param plots: Optional directory where ``diff_xy.png``, ``diff_xz.png``, ``diff_yz.png``,
+        and ``report.json`` are written.
+    :param px: Pixel width for rendered diff slices when ``plots`` is given.
+    """
+    ma = _ensure_model(model_a)
+    mb = _ensure_model(model_b)
+    rep = _diff_models(
+        ma,
+        mb,
+        by=by,
+        region=region,
+        samples=samples,
+        seed=seed,
+        h=h,
+        probes=probes,
+    )
+    if plots is not None:
+        out_dir = Path(plots)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        box = rep["diff_bbox"] or rep["region"]
+        (x0, y0, z0), (x1, y1, z1) = box
+        cx, cy, cz = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)
+        px_clamped = max(1, int(px))
+        plot_files: list[str] = []
+        for fname, kw in (
+            ("diff_xy.png", {"z": cz}),
+            ("diff_xz.png", {"y": cy}),
+            ("diff_yz.png", {"x": cx}),
+        ):
+            img = ma.diff_slice(
+                mb,
+                region=rep["region"],
+                width=px_clamped,
+                by=by,
+                outline=True,
+                **kw,
+            )
+            img.save(out_dir / fname)
+            plot_files.append(fname)
+        rep["plots"] = plot_files
+        (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    return rep

@@ -26,6 +26,7 @@ __all__ = [
     "_read_openmc_plots",
     "_tripoli_to_mcnp",
     "_dragon_to_mcnp",
+    "_diff_models",
     "set_threads",
     "threads",
     "Model",
@@ -92,6 +93,19 @@ def _tripoli_to_mcnp(text: str) -> str:
 
 def _dragon_to_mcnp(text: str) -> str:
     """Translate native DRAGON5 CLE-2000 `GEO:` text directly into canonical MCNP text."""
+
+def _diff_models(
+    model_a: Model,
+    model_b: Model,
+    *,
+    by: Literal["material", "cell", "label"] = "material",
+    region: Optional[_Region] = None,
+    samples: int = 50_000,
+    seed: int = 1,
+    h: Optional[float] = None,
+    probes: int = 12,
+) -> dict[str, Any]:
+    """Quantitatively compare two compiled models using lockstep sampling and optional volume grids."""
 
 def set_threads(n: int) -> None:
     """Use `n` worker threads; only before the first query."""
@@ -762,6 +776,21 @@ class Model:
         `field` (a `Field` of this model) over the cells. `legend=True`
         appends a horizontal colourbar when `field` or `colour="density"` is active.
         """
+    def to_openmc_xml(self) -> tuple[str, list[str]]:
+        """Export this compiled geometry and its materials as `(xml, warnings)` in OpenMC XML format."""
+    def diff_slice(
+        self,
+        other: Model,
+        *,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        z: Optional[float] = None,
+        region: Optional[_Region] = None,
+        width: int = 800,
+        by: Literal["material", "cell", "label"] = "material",
+        outline: bool = True,
+    ) -> Image:
+        """Render a highlighted 2D visual diff slice comparing this model against `other`."""
     def render(
         self,
         *,

@@ -10,6 +10,7 @@
 mod args;
 mod common;
 mod convert;
+mod diff;
 mod field;
 mod fingerprint;
 mod info;
@@ -67,8 +68,10 @@ enum Cmd {
     /// its composition sorts into (steel, concrete, water...) and its colour,
     /// roughness, metalness and clarity.
     Materials(info::MaterialsArgs),
-    /// Translate OpenMC XML, TRIPOLI-4, or DRAGON5 inputs into MCNP syntax.
+    /// Translate between MCNP, OpenMC XML, TRIPOLI-4, and DRAGON5 geometry inputs.
     Convert(convert::ConvertArgs),
+    /// Compare two geometry models quantitatively and visually.
+    Diff(diff::DiffArgs),
     /// Diagnose lost-particle coordinates against any supported input model.
     Lost(lost::LostArgs),
     /// Digests of every cell and universe that ignore numbering and card order.
@@ -169,6 +172,7 @@ impl Cmd {
             Cmd::Slice(a) => a.format == OutFormat::Json,
             Cmd::Render(a) => a.format == OutFormat::Json,
             Cmd::Convert(a) => a.format == OutFormat::Json,
+            Cmd::Diff(a) => a.format == Format::Json,
             Cmd::Plots(a) => a.format == OutFormat::Json,
             Cmd::Fingerprint(a) => a.format == Format::Json || !a.diffs(),
             Cmd::View(_) => false,
@@ -187,6 +191,7 @@ fn run(cmd: Cmd, open: &Open) -> Result<u8, String> {
         Cmd::Render(a) => a.run(open),
         Cmd::Materials(a) => a.run(open),
         Cmd::Convert(a) => a.run(open),
+        Cmd::Diff(a) => a.run(open),
         Cmd::Lost(a) => a.run(open),
         Cmd::Fingerprint(a) => a.run(open),
         Cmd::View(a) => a.run(open),
