@@ -31,7 +31,7 @@ jobs:
       # engine alone is built without it.
       - run: cargo clippy -p llevant --all-targets -- -D warnings
       # What docs.rs shows: no broken or private links.
-      - run: cargo doc --no-deps --lib -p llevant -p llevant-scene -p llevant-render -p llevant-gpu -p llevant-viewer -p llevant-cli
+      - run: cargo doc --no-deps --lib -p llevant -p llevant-openmc -p llevant-tripoli -p llevant-dragon -p llevant-scene -p llevant-render -p llevant-gpu -p llevant-viewer -p llevant-cli
         env:
           RUSTDOCFLAGS: "-D warnings"
 
@@ -90,7 +90,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - working-directory: crates/llevant-py
         run: |
-          python -m pip install maturin numpy pytest mypy polars pandas
+          python -m pip install maturin numpy pytest mypy polars pandas h5py
           maturin build --release -o dist
           python -m pip install dist/*.whl
           python -m pytest tests

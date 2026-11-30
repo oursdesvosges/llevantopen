@@ -17,7 +17,7 @@ use crate::json;
 
 #[derive(clap::Args)]
 pub(crate) struct InfoArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     /// Print every diagnostic, not just the first 20 (JSON has them all).
     #[arg(long)]
@@ -35,7 +35,7 @@ impl InfoArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct BboxArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     /// The cells, as a rule (`c 10-20`, `u 5 & m 3`, `label "BSV"`, as
     /// --isolate), or
@@ -69,7 +69,7 @@ impl BboxArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct MaterialsArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     #[command(flatten)]
     looks: LookArgs,

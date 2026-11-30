@@ -23,7 +23,12 @@ fn edge_with(p: vec2<i32>, q: vec2<i32>) -> bool {
     if abs(tp - tq) > F.params[0].y * min(tp, tq) {
         return true;
     }
-    return dot(hit_normal(p), hit_normal(q)) < F.params[0].z;
+    let np = hit_normal(p);
+    let nq = hit_normal(q);
+    if all(np == vec3<f32>(0.0)) || all(nq == vec3<f32>(0.0)) {
+        return false;
+    }
+    return dot(np, nq) < F.params[0].z;
 }
 
 fn effect(p: vec2<i32>) -> vec4<f32> {

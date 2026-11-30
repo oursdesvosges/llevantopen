@@ -11,6 +11,18 @@ use llevant_scene::materials::{Looks, Spec};
 
 use crate::common::err;
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OutFormat {
+    Text,
+    Json,
+}
+
 /// Which part of the model to open.
 #[derive(clap::Args, Clone)]
 pub(crate) struct Open {
@@ -23,9 +35,28 @@ pub(crate) struct Open {
     /// `x0,y0,z0,x1,y1,z1` in cm (in the universe's frame).
     #[arg(long, global = true, default_value = "own")]
     cut: String,
+    /// Suppress informational stderr progress messages.
+    #[arg(short, long, global = true)]
+    pub(crate) quiet: bool,
+    /// Format for stderr progress messages.
+    #[arg(long, global = true, value_enum, default_value = "text")]
+    pub(crate) log_format: LogFormat,
 }
 
 impl Open {
+    /// Emit a progress/status message on stderr unless `--quiet` is set.
+    pub(crate) fn log(&self, stage: &str, msg: &str) {
+        if self.quiet {
+            return;
+        }
+        match self.log_format {
+            LogFormat::Text => eprintln!("{msg}"),
+            LogFormat::Json => {
+                eprintln!("{}", serde_json::json!({ "stage": stage, "message": msg }));
+            }
+        }
+    }
+
     pub(crate) fn cut(&self) -> Result<Cut, String> {
         match self.cut.as_str() {
             "own" => Ok(Cut::Own),

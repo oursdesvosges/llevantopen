@@ -6,10 +6,17 @@
 //! `llevant-scene`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Translated DRAGON5 output plus non-fatal translator warnings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragonTranslation {
+    pub mcnp: String,
+    pub warnings: Vec<String>,
+}
 
 /// Errors produced when loading or translating a DRAGON5 `GEO:` input file.
 #[derive(Debug)]
@@ -65,29 +72,42 @@ pub fn is_dragon_bytes(input: &[u8]) -> bool {
         .any(|w| w[0] == ":=" && w[1].eq_ignore_ascii_case("GEO:"))
 }
 
-/// Read an input file (DRAGON5 or MCNP) and return MCNP-compatible bytes.
-pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, DragonError> {
+/// Read an input file (DRAGON5 or MCNP) and return MCNP-compatible bytes and warnings.
+pub fn read_input_with_warnings(path: &Path) -> Result<(Vec<u8>, Vec<String>), DragonError> {
     let bytes = fs::read(path).map_err(|source| DragonError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     if is_dragon_path(path) || is_dragon_bytes(&bytes) {
         let text = String::from_utf8_lossy(&bytes);
-        let mcnp = dragon_to_mcnp(&text)?;
-        return Ok(mcnp.into_bytes());
+        let out = dragon_to_mcnp_with_warnings(&text)?;
+        return Ok((out.mcnp.into_bytes(), out.warnings));
     }
-    Ok(bytes)
+    Ok((bytes, Vec::new()))
+}
+
+/// Read an input file (DRAGON5 or MCNP) and return MCNP-compatible bytes.
+pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, DragonError> {
+    read_input_with_warnings(path).map(|(b, _)| b)
+}
+
+/// If `input` contains a DRAGON5 `GEO:` deck, translate it into canonical MCNP bytes and warnings;
+/// otherwise borrow `input` untouched with zero allocation.
+pub fn maybe_translate_bytes_with_warnings(
+    input: &[u8],
+) -> Result<(Cow<'_, [u8]>, Vec<String>), DragonError> {
+    if !is_dragon_bytes(input) {
+        return Ok((Cow::Borrowed(input), Vec::new()));
+    }
+    let text = String::from_utf8_lossy(input);
+    let out = dragon_to_mcnp_with_warnings(&text)?;
+    Ok((Cow::Owned(out.mcnp.into_bytes()), out.warnings))
 }
 
 /// If `input` contains a DRAGON5 `GEO:` deck, translate it into canonical MCNP bytes;
 /// otherwise borrow `input` untouched with zero allocation.
 pub fn maybe_translate_bytes(input: &[u8]) -> Result<Cow<'_, [u8]>, DragonError> {
-    if !is_dragon_bytes(input) {
-        return Ok(Cow::Borrowed(input));
-    }
-    let text = String::from_utf8_lossy(input);
-    let mcnp = dragon_to_mcnp(&text)?;
-    Ok(Cow::Owned(mcnp.into_bytes()))
+    maybe_translate_bytes_with_warnings(input).map(|(b, _)| b)
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +184,8 @@ enum DragonKind {
     Hexcel,
     Car2d { nx: usize, ny: usize },
     Car3d { nx: usize, ny: usize, nz: usize },
+    Hex2d,
+    Hex3d,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +220,8 @@ fn is_keyword(tok: &str) -> bool {
             | "HEXCEL"
             | "CAR2D"
             | "CAR3D"
+            | "HEX2D"
+            | "HEX3D"
             | "MESHX"
             | "MESHY"
             | "MESHZ"
@@ -298,6 +322,26 @@ fn parse_geo_block(
                 .ok_or_else(|| DragonError::Parse(format!("GEO: `{name}` CAR3D missing nz")))?;
             *idx += 3;
             DragonKind::Car3d { nx, ny, nz }
+        }
+        "HEX2D" => {
+            while toks
+                .get(*idx)
+                .and_then(|t| t.parse::<usize>().ok())
+                .is_some()
+            {
+                *idx += 1;
+            }
+            DragonKind::Hex2d
+        }
+        "HEX3D" => {
+            while toks
+                .get(*idx)
+                .and_then(|t| t.parse::<usize>().ok())
+                .is_some()
+            {
+                *idx += 1;
+            }
+            DragonKind::Hex3d
         }
         other => {
             return Err(DragonError::Parse(format!(
@@ -451,10 +495,10 @@ fn parse_geo_block(
                     *idx += 1;
                 }
             }
-            "SECT" | "TURN" => {
-                while toks.get(*idx).is_some_and(|t| !is_keyword(t)) {
-                    *idx += 1;
-                }
+            "SECT" | "TURN" | "BIHET" => {
+                return Err(DragonError::Parse(format!(
+                    "unsupported DRAGON5 directive `{kw}`: symmetry and double-heterogeneity cannot be lowered faithfully"
+                )));
             }
             _ => {}
         }
@@ -484,6 +528,7 @@ struct McnpEmitter {
     cells: Vec<String>,
     surfaces: Vec<String>,
     transforms: Vec<String>,
+    densities: HashMap<i64, f64>,
     next_cell_id: i64,
     next_surf_id: i64,
     next_univ_id: i64,
@@ -491,11 +536,12 @@ struct McnpEmitter {
 }
 
 impl McnpEmitter {
-    fn new() -> Self {
+    fn new(densities: HashMap<i64, f64>) -> Self {
         Self {
             cells: Vec::new(),
             surfaces: Vec::new(),
             transforms: Vec::new(),
+            densities,
             next_cell_id: 1,
             next_surf_id: 1,
             next_univ_id: 1,
@@ -543,12 +589,81 @@ impl McnpEmitter {
 
     fn push_cell(&mut self, mat: i64, region: &str, u: Option<i64>, comment: &str) {
         let cid = self.alloc_cell();
-        let rho = if mat > 0 { " -1" } else { "" };
+        // Use negative g/cm^3 density when extracted from LIB:/MIX:; otherwise keep
+        // positive placeholder 1 without Mn cards so mass stays unset.
+        let rho = if mat <= 0 {
+            String::new()
+        } else if let Some(&d) = self.densities.get(&mat) {
+            format!(" {}", fmt_num(d))
+        } else {
+            " 1".to_string()
+        };
         let u_clause = u.map_or(String::new(), |uv| format!(" u={uv}"));
         self.cells.push(format!(
             "{cid} {mat}{rho} {region}{u_clause} imp:n=1 $ {comment}"
         ));
     }
+}
+
+fn parse_lib_mix_densities(toks: &[String]) -> HashMap<i64, f64> {
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let is_lib_or_mix = toks.get(i + 1).is_some_and(|t| t == ":=")
+            && toks
+                .get(i + 2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("LIB:") || t.eq_ignore_ascii_case("MIX:"));
+        if !is_lib_or_mix {
+            i += 1;
+            continue;
+        }
+        i += 3;
+        while i < toks.len() && toks[i] != ";" {
+            if toks[i].eq_ignore_ascii_case("MIX") {
+                if let Some(mid) = toks.get(i + 1).and_then(|t| t.parse::<i64>().ok()) {
+                    i += 2;
+                    let start = i;
+                    while i < toks.len() && toks[i] != ";" && !toks[i].eq_ignore_ascii_case("MIX") {
+                        i += 1;
+                    }
+                    let slice = &toks[start..i];
+                    let mut dens: Option<f64> = None;
+                    for k in 0..slice.len() {
+                        if slice[k].eq_ignore_ascii_case("DENS")
+                            || slice[k].eq_ignore_ascii_case("RHO")
+                        {
+                            if let Some(d) = slice
+                                .get(k + 1)
+                                .and_then(|t| t.parse::<f64>().ok())
+                                .filter(|&v| v > 0.0)
+                            {
+                                dens = Some(-d);
+                                break;
+                            }
+                        }
+                    }
+                    if dens.is_none() {
+                        let first_f = slice.first().and_then(|t| t.parse::<f64>().ok());
+                        let second_f = slice.get(1).and_then(|t| t.parse::<f64>().ok());
+                        if let (Some(_temp), Some(d)) = (first_f, second_f) {
+                            if d > 0.0 {
+                                dens = Some(-d);
+                            }
+                        }
+                    }
+                    if let Some(d) = dens {
+                        out.insert(mid, d);
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if i < toks.len() && toks[i] == ";" {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn bounds_from_mesh(mesh: &[f64], label: &str) -> Result<(f64, f64), DragonError> {
@@ -911,6 +1026,15 @@ fn emit_carcel(
 }
 
 fn emit_tube(g: &DragonGeom, em: &mut McnpEmitter) -> Result<Vec<String>, DragonError> {
+    emit_tube_into(g, em, None, false)
+}
+
+fn emit_tube_into(
+    g: &DragonGeom,
+    em: &mut McnpEmitter,
+    u: Option<i64>,
+    center_local: bool,
+) -> Result<Vec<String>, DragonError> {
     validate_radii(&g.radii, &g.name)?;
     if g.radii.is_empty() {
         return Err(DragonError::Parse(format!(
@@ -927,8 +1051,14 @@ fn emit_tube(g: &DragonGeom, em: &mut McnpEmitter) -> Result<Vec<String>, Dragon
     let orig_nr = g.radii.len();
     let orig_nz = raw_znodes.len() - 1;
     let (radii, r_parents) = expand_radii(&g.radii, &g.splitr, &g.name)?;
-    let (znodes, z_parents) =
+    let (mut znodes, z_parents) =
         expand_linear_mesh(&raw_znodes, &g.splitz, &format!("{} MESHZ", g.name))?;
+    if center_local {
+        let shift_z = 0.5 * (znodes[0] + *znodes.last().unwrap());
+        for z in &mut znodes {
+            *z -= shift_z;
+        }
+    }
     let nr = radii.len();
     let nz = znodes.len() - 1;
     let unsplit_expected = orig_nr * orig_nz;
@@ -968,10 +1098,19 @@ fn emit_tube(g: &DragonGeom, em: &mut McnpEmitter) -> Result<Vec<String>, Dragon
             em.push_cell(
                 mid,
                 &expr,
-                None,
+                u,
                 &format!("{} TUBE ring {ir} mix={mid}", g.name),
             );
         }
+    }
+    if u.is_some() {
+        let outer_void = format!(
+            "({} : -{} : {})",
+            csurfs.last().unwrap(),
+            zsurfs[0],
+            zsurfs.last().unwrap()
+        );
+        em.push_cell(0, &outer_void, u, &format!("{} TUBE outer void", g.name));
     }
 
     Ok(vec![
@@ -982,6 +1121,15 @@ fn emit_tube(g: &DragonGeom, em: &mut McnpEmitter) -> Result<Vec<String>, Dragon
 }
 
 fn emit_hexcel(g: &DragonGeom, em: &mut McnpEmitter) -> Result<String, DragonError> {
+    emit_hexcel_into(g, em, None, false)
+}
+
+fn emit_hexcel_into(
+    g: &DragonGeom,
+    em: &mut McnpEmitter,
+    u: Option<i64>,
+    center_local: bool,
+) -> Result<String, DragonError> {
     let side = g
         .side
         .ok_or_else(|| DragonError::Parse(format!("HEXCEL `{}` missing SIDE parameter", g.name)))?;
@@ -995,8 +1143,14 @@ fn emit_hexcel(g: &DragonGeom, em: &mut McnpEmitter) -> Result<String, DragonErr
     let orig_nr = g.radii.len();
     let orig_nz = raw_znodes.len() - 1;
     let (radii, r_parents) = expand_radii(&g.radii, &g.splitr, &g.name)?;
-    let (znodes, z_parents) =
+    let (mut znodes, z_parents) =
         expand_linear_mesh(&raw_znodes, &g.splitz, &format!("{} MESHZ", g.name))?;
+    if center_local {
+        let shift_z = 0.5 * (znodes[0] + *znodes.last().unwrap());
+        for z in &mut znodes {
+            *z -= shift_z;
+        }
+    }
     let nr = radii.len();
     let nz = znodes.len() - 1;
     let unsplit_expected = (orig_nr + 1) * orig_nz;
@@ -1026,7 +1180,11 @@ fn emit_hexcel(g: &DragonGeom, em: &mut McnpEmitter) -> Result<String, DragonErr
     let zsurfs: Vec<i64> = znodes.iter().map(|&z| em.push_surf("pz", &[z])).collect();
 
     for iz in 0..nz {
-        let zbox = format!("{} -{} -{hex_surf}", zsurfs[iz], zsurfs[iz + 1]);
+        let zbox = if u.is_some() {
+            format!("{} -{}", zsurfs[iz], zsurfs[iz + 1])
+        } else {
+            format!("{} -{} -{hex_surf}", zsurfs[iz], zsurfs[iz + 1])
+        };
         for ir in 0..nr {
             let mid = if use_split_mix {
                 g.mix[iz * (nr + 1) + ir]
@@ -1041,7 +1199,7 @@ fn emit_hexcel(g: &DragonGeom, em: &mut McnpEmitter) -> Result<String, DragonErr
             em.push_cell(
                 mid,
                 &expr,
-                None,
+                u,
                 &format!("{} HEXCEL ring {ir} mix={mid}", g.name),
             );
         }
@@ -1058,7 +1216,7 @@ fn emit_hexcel(g: &DragonGeom, em: &mut McnpEmitter) -> Result<String, DragonErr
         em.push_cell(
             mod_mid,
             &outer,
-            None,
+            u,
             &format!("{} HEXCEL mod mix={mod_mid}", g.name),
         );
     }
@@ -1066,16 +1224,146 @@ fn emit_hexcel(g: &DragonGeom, em: &mut McnpEmitter) -> Result<String, DragonErr
     Ok(hex_surf.to_string())
 }
 
-fn emit_cartesian_grid(
+fn sub_span(
     g: &DragonGeom,
-    nx: usize,
-    ny: usize,
-    nz: usize,
+    global_subs: &HashMap<String, &DragonGeom>,
+) -> Result<GeomSpan, DragonError> {
+    match g.kind {
+        DragonKind::Carcel => geom_span(g),
+        DragonKind::Tube => {
+            validate_radii(&g.radii, &g.name)?;
+            let r = *g
+                .radii
+                .last()
+                .ok_or_else(|| DragonError::Parse(format!("TUBE `{}` requires RADIUS", g.name)))?;
+            let z = if g.meshz.is_empty() {
+                vec![-10.0, 10.0]
+            } else {
+                bounds_from_mesh(&g.meshz, &format!("{} MESHZ", g.name))?;
+                g.meshz.clone()
+            };
+            Ok(([-r, r], [-r, r], z))
+        }
+        DragonKind::Hexcel => {
+            let side = g.side.ok_or_else(|| {
+                DragonError::Parse(format!("HEXCEL `{}` missing SIDE parameter", g.name))
+            })?;
+            let half_flat = side * 3.0_f64.sqrt() * 0.5;
+            let z = if g.meshz.is_empty() {
+                vec![-10.0, 10.0]
+            } else {
+                bounds_from_mesh(&g.meshz, &format!("{} MESHZ", g.name))?;
+                g.meshz.clone()
+            };
+            Ok(([-half_flat, half_flat], [-side, side], z))
+        }
+        DragonKind::Car2d { nx, ny } => {
+            let (x0, x1) = if !g.meshx.is_empty() {
+                bounds_from_mesh(&g.meshx, &format!("{} MESHX", g.name))?
+            } else if let Some(first) = g.cells.first().and_then(|c| {
+                let k = c.to_ascii_uppercase();
+                global_subs.get(&k).copied().or_else(|| g.sub_geoms.get(&k))
+            }) {
+                let (xs, _, _) = sub_span(first, global_subs)?;
+                (0.0, nx as f64 * (xs[1] - xs[0]))
+            } else {
+                (0.0, nx as f64)
+            };
+            let (y0, y1) = if !g.meshy.is_empty() {
+                bounds_from_mesh(&g.meshy, &format!("{} MESHY", g.name))?
+            } else if let Some(first) = g.cells.first().and_then(|c| {
+                let k = c.to_ascii_uppercase();
+                global_subs.get(&k).copied().or_else(|| g.sub_geoms.get(&k))
+            }) {
+                let (_, ys, _) = sub_span(first, global_subs)?;
+                (0.0, ny as f64 * (ys[1] - ys[0]))
+            } else {
+                (0.0, ny as f64)
+            };
+            let z = if g.meshz.is_empty() {
+                vec![-10.0, 10.0]
+            } else {
+                bounds_from_mesh(&g.meshz, &format!("{} MESHZ", g.name))?;
+                g.meshz.clone()
+            };
+            Ok(([x0, x1], [y0, y1], z))
+        }
+        DragonKind::Car3d { nx, ny, nz } => {
+            let (x0, x1) = if !g.meshx.is_empty() {
+                bounds_from_mesh(&g.meshx, &format!("{} MESHX", g.name))?
+            } else {
+                (0.0, nx as f64)
+            };
+            let (y0, y1) = if !g.meshy.is_empty() {
+                bounds_from_mesh(&g.meshy, &format!("{} MESHY", g.name))?
+            } else {
+                (0.0, ny as f64)
+            };
+            let z = if g.meshz.is_empty() {
+                vec![-10.0, -10.0 + nz as f64 * 20.0]
+            } else {
+                bounds_from_mesh(&g.meshz, &format!("{} MESHZ", g.name))?;
+                g.meshz.clone()
+            };
+            Ok(([x0, x1], [y0, y1], z))
+        }
+        DragonKind::Hex2d | DragonKind::Hex3d => Err(DragonError::Parse(format!(
+            "`{}` cannot be nested as a Cartesian sub-cell",
+            g.name
+        ))),
+    }
+}
+
+fn is_nonuniform_mesh(nodes: &[f64]) -> bool {
+    if nodes.len() < 3 {
+        return false;
+    }
+    let w0 = nodes[1] - nodes[0];
+    nodes.windows(2).any(|w| ((w[1] - w[0]) - w0).abs() > 1e-6)
+}
+
+fn emit_sub_universe(
+    sub: &DragonGeom,
+    uid: i64,
     em: &mut McnpEmitter,
     global_subs: &HashMap<String, DragonGeom>,
+) -> Result<(), DragonError> {
+    match sub.kind {
+        DragonKind::Carcel => {
+            emit_carcel(sub, em, Some(uid), true)?;
+        }
+        DragonKind::Tube => {
+            emit_tube_into(sub, em, Some(uid), true)?;
+        }
+        DragonKind::Hexcel => {
+            emit_hexcel_into(sub, em, Some(uid), true)?;
+        }
+        DragonKind::Car2d { nx, ny } => {
+            emit_cartesian_grid(sub, [nx, ny, 1], em, global_subs, Some(uid), true)?;
+        }
+        DragonKind::Car3d { nx, ny, nz } => {
+            emit_cartesian_grid(sub, [nx, ny, nz], em, global_subs, Some(uid), true)?;
+        }
+        DragonKind::Hex2d | DragonKind::Hex3d => {
+            return Err(DragonError::Parse(format!(
+                "nested hexagonal sub-grid `{}` is not supported inside Cartesian grid",
+                sub.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn emit_cartesian_grid(
+    g: &DragonGeom,
+    [nx, ny, nz]: [usize; 3],
+    em: &mut McnpEmitter,
+    global_subs: &HashMap<String, DragonGeom>,
+    u: Option<i64>,
+    center_local: bool,
 ) -> Result<[i64; 6], DragonError> {
     if !g.cells.is_empty() {
-        // Heterogeneous lattice referenced via `CELL U1 U2 ...`
+        // Heterogeneous lattice or non-uniform grid referenced via `CELL U1 U2 ...`
         let expected = nx * ny * nz;
         if g.cells.len() != expected {
             return Err(DragonError::Parse(format!(
@@ -1095,6 +1383,7 @@ fn emit_cartesian_grid(
 
         let mut univ_by_name: HashMap<String, i64> = HashMap::new();
         let mut pitch: Option<[f64; 3]> = None;
+        let mut sub_spans: HashMap<String, [f64; 3]> = HashMap::new();
 
         for cname in &g.cells {
             let key = cname.to_ascii_uppercase();
@@ -1107,26 +1396,133 @@ fn emit_cartesian_grid(
                     g.name
                 )));
             };
-            let ([x0, x1], [y0, y1], znodes) = geom_span(sub)?;
+            if matches!(
+                sub.kind,
+                DragonKind::Hex2d | DragonKind::Hex3d | DragonKind::Hexcel
+            ) {
+                return Err(DragonError::Parse(format!(
+                    "`{}` references hexagonal sub-geometry `{cname}` ({:?}) inside Cartesian grid",
+                    g.name, sub.kind
+                )));
+            }
+            let ([x0, x1], [y0, y1], znodes) = sub_span(sub, &merged_subs)?;
             let dx = x1 - x0;
             let dy = y1 - y0;
             let dz = *znodes.last().unwrap() - znodes[0];
             if pitch.is_none() {
                 pitch = Some([dx, dy, dz]);
             }
+            sub_spans.insert(key.clone(), [dx, dy, dz]);
             let uid = em.alloc_univ();
-            emit_carcel(sub, em, Some(uid), true)?;
+            emit_sub_universe(sub, uid, em, global_subs)?;
             univ_by_name.insert(key, uid);
         }
 
         let [px, py, pz] = pitch.unwrap_or([1.0, 1.0, 20.0]);
-        let u_lat = em.alloc_univ();
+        let has_explicit_x = g.meshx.len() == nx + 1;
+        let has_explicit_y = g.meshy.len() == ny + 1;
+        let has_explicit_z = g.meshz.len() == nz + 1;
+        if has_explicit_x {
+            bounds_from_mesh(&g.meshx, &format!("{} MESHX", g.name))?;
+        }
+        if has_explicit_y {
+            bounds_from_mesh(&g.meshy, &format!("{} MESHY", g.name))?;
+        }
+        if has_explicit_z {
+            bounds_from_mesh(&g.meshz, &format!("{} MESHZ", g.name))?;
+        }
 
-        let (x_origin, y_origin, z_origin) = (
-            g.meshx.first().copied().unwrap_or(0.0),
-            g.meshy.first().copied().unwrap_or(0.0),
-            g.meshz.first().copied().unwrap_or(-0.5 * pz),
-        );
+        let uniform_x: Vec<f64> = if has_explicit_x {
+            g.meshx.clone()
+        } else {
+            let x0 = g.meshx.first().copied().unwrap_or(0.0);
+            (0..=nx).map(|k| x0 + k as f64 * px).collect()
+        };
+        let uniform_y: Vec<f64> = if has_explicit_y {
+            g.meshy.clone()
+        } else {
+            let y0 = g.meshy.first().copied().unwrap_or(0.0);
+            (0..=ny).map(|k| y0 + k as f64 * py).collect()
+        };
+        let uniform_z: Vec<f64> = if has_explicit_z {
+            g.meshz.clone()
+        } else {
+            let z0 = g.meshz.first().copied().unwrap_or(-0.5 * pz);
+            (0..=nz).map(|k| z0 + k as f64 * pz).collect()
+        };
+
+        let shift_x = if center_local {
+            0.5 * (uniform_x[0] + *uniform_x.last().unwrap())
+        } else {
+            0.0
+        };
+        let shift_y = if center_local {
+            0.5 * (uniform_y[0] + *uniform_y.last().unwrap())
+        } else {
+            0.0
+        };
+        let shift_z = if center_local {
+            0.5 * (uniform_z[0] + *uniform_z.last().unwrap())
+        } else {
+            0.0
+        };
+
+        let nonuniform = is_nonuniform_mesh(&uniform_x)
+            || is_nonuniform_mesh(&uniform_y)
+            || is_nonuniform_mesh(&uniform_z);
+
+        if nonuniform {
+            let xsurfs: Vec<i64> = uniform_x
+                .iter()
+                .map(|&x| em.push_surf("px", &[x - shift_x]))
+                .collect();
+            let ysurfs: Vec<i64> = uniform_y
+                .iter()
+                .map(|&y| em.push_surf("py", &[y - shift_y]))
+                .collect();
+            let zsurfs: Vec<i64> = uniform_z
+                .iter()
+                .map(|&z| em.push_surf("pz", &[z - shift_z]))
+                .collect();
+            let u_clause = u.map_or(String::new(), |uv| format!(" u={uv}"));
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let cname = &g.cells[(iz * ny + iy) * nx + ix];
+                        let sub_uid = univ_by_name[&cname.to_ascii_uppercase()];
+                        let cx = 0.5 * (uniform_x[ix] + uniform_x[ix + 1]) - shift_x;
+                        let cy = 0.5 * (uniform_y[iy] + uniform_y[iy + 1]) - shift_y;
+                        let cz = 0.5 * (uniform_z[iz] + uniform_z[iz + 1]) - shift_z;
+                        let tr_id = em.alloc_tr(cx, cy, cz);
+                        let cid = em.alloc_cell();
+                        em.cells.push(format!(
+                            "{cid} 0 {} -{} {} -{} {} -{}{} fill={sub_uid} ({tr_id}) imp:n=1 $ {} slot ({ix},{iy},{iz})",
+                            xsurfs[ix],
+                            xsurfs[ix + 1],
+                            ysurfs[iy],
+                            ysurfs[iy + 1],
+                            zsurfs[iz],
+                            zsurfs[iz + 1],
+                            u_clause,
+                            g.name,
+                        ));
+                    }
+                }
+            }
+            return Ok([
+                xsurfs[0],
+                *xsurfs.last().unwrap(),
+                ysurfs[0],
+                *ysurfs.last().unwrap(),
+                zsurfs[0],
+                *zsurfs.last().unwrap(),
+            ]);
+        }
+
+        let u_lat = em.alloc_univ();
+        let x_origin = uniform_x[0] - shift_x;
+        let y_origin = uniform_y[0] - shift_y;
+        let z_origin = uniform_z[0] - shift_z;
 
         let ux0 = em.push_surf("px", &[-0.5 * px]);
         let ux1 = em.push_surf("px", &[0.5 * px]);
@@ -1162,8 +1558,9 @@ fn emit_cartesian_grid(
             z_origin + 0.5 * pz,
         );
         let env_cid = em.alloc_cell();
+        let u_clause = u.map_or(String::new(), |uv| format!(" u={uv}"));
         em.cells.push(format!(
-            "{env_cid} 0 {gx0} -{gx1} {gy0} -{gy1} {gz0} -{gz1} fill={u_lat} ({tr_id}) imp:n=1 $ {} assembly",
+            "{env_cid} 0 {gx0} -{gx1} {gy0} -{gy1} {gz0} -{gz1}{u_clause} fill={u_lat} ({tr_id}) imp:n=1 $ {} assembly",
             g.name
         ));
 
@@ -1171,9 +1568,9 @@ fn emit_cartesian_grid(
     }
 
     // Homogeneous grid with MIX
-    let (xnodes, x_parents) =
+    let (mut xnodes, x_parents) =
         expand_linear_mesh(&g.meshx, &g.splitx, &format!("{} MESHX", g.name))?;
-    let (ynodes, y_parents) =
+    let (mut ynodes, y_parents) =
         expand_linear_mesh(&g.meshy, &g.splity, &format!("{} MESHY", g.name))?;
     let raw_znodes = if g.meshz.is_empty() {
         vec![-10.0, 10.0]
@@ -1188,7 +1585,7 @@ fn emit_cartesian_grid(
         bounds_from_mesh(&g.meshz, "MESHZ")?;
         g.meshz.clone()
     };
-    let (znodes, z_parents) =
+    let (mut znodes, z_parents) =
         expand_linear_mesh(&raw_znodes, &g.splitz, &format!("{} MESHZ", g.name))?;
 
     if g.meshx.len() != nx + 1 || g.meshy.len() != ny + 1 {
@@ -1201,6 +1598,21 @@ fn emit_cartesian_grid(
     }
     bounds_from_mesh(&g.meshx, "MESHX")?;
     bounds_from_mesh(&g.meshy, "MESHY")?;
+
+    if center_local {
+        let sx = 0.5 * (xnodes[0] + *xnodes.last().unwrap());
+        let sy = 0.5 * (ynodes[0] + *ynodes.last().unwrap());
+        let sz = 0.5 * (znodes[0] + *znodes.last().unwrap());
+        for v in &mut xnodes {
+            *v -= sx;
+        }
+        for v in &mut ynodes {
+            *v -= sy;
+        }
+        for v in &mut znodes {
+            *v -= sz;
+        }
+    }
 
     let snx = xnodes.len() - 1;
     let sny = ynodes.len() - 1;
@@ -1248,7 +1660,7 @@ fn emit_cartesian_grid(
                 em.push_cell(
                     mid,
                     &region,
-                    None,
+                    u,
                     &format!("{} ({ix},{iy},{iz}) mix={mid}", g.name),
                 );
             }
@@ -1265,10 +1677,184 @@ fn emit_cartesian_grid(
     ])
 }
 
+fn hex_spiral_coords(n_cells: usize) -> (Vec<(i64, i64)>, i64) {
+    let mut coords = Vec::with_capacity(n_cells);
+    coords.push((0, 0));
+    let mut ring = 1i64;
+    let dirs = [(0, -1), (-1, 0), (-1, 1), (0, 1), (1, 0), (1, -1)];
+    while coords.len() < n_cells {
+        let mut cur = (ring, 0);
+        for &(di, dj) in &dirs {
+            for _ in 0..ring {
+                if coords.len() >= n_cells {
+                    break;
+                }
+                coords.push(cur);
+                cur = (cur.0 + di, cur.1 + dj);
+            }
+        }
+        ring += 1;
+    }
+    let max_ring = (ring - 1).max(0);
+    (coords, max_ring)
+}
+
+fn emit_hex_grid(
+    g: &DragonGeom,
+    is_3d: bool,
+    em: &mut McnpEmitter,
+    global_subs: &HashMap<String, DragonGeom>,
+) -> Result<Vec<String>, DragonError> {
+    let mut merged_subs: HashMap<String, &DragonGeom> = HashMap::new();
+    for (k, v) in global_subs {
+        merged_subs.insert(k.clone(), v);
+    }
+    for (k, v) in &g.sub_geoms {
+        merged_subs.insert(k.clone(), v);
+    }
+
+    let znodes = if g.meshz.is_empty() {
+        vec![-10.0, 10.0]
+    } else {
+        bounds_from_mesh(&g.meshz, &format!("{} MESHZ", g.name))?;
+        g.meshz.clone()
+    };
+    let z0 = znodes[0];
+    let z1 = *znodes.last().unwrap();
+    let dz = z1 - z0;
+    let z_mid = 0.5 * (z0 + z1);
+    let nz = if is_3d { znodes.len() - 1 } else { 1 };
+
+    let mut side = g.side;
+    let slot_univs: Vec<i64> = if !g.cells.is_empty() {
+        let mut univ_by_name: HashMap<String, i64> = HashMap::new();
+        for cname in &g.cells {
+            let key = cname.to_ascii_uppercase();
+            if univ_by_name.contains_key(&key) {
+                continue;
+            }
+            let Some(&sub) = merged_subs.get(&key) else {
+                return Err(DragonError::Parse(format!(
+                    "`{}` references undefined sub-geometry `{cname}`",
+                    g.name
+                )));
+            };
+            if side.is_none() {
+                side = sub.side;
+            }
+            let uid = em.alloc_univ();
+            emit_sub_universe(sub, uid, em, global_subs)?;
+            univ_by_name.insert(key, uid);
+        }
+        g.cells
+            .iter()
+            .map(|c| univ_by_name[&c.to_ascii_uppercase()])
+            .collect()
+    } else if !g.mix.is_empty() {
+        let mut univ_by_mix: HashMap<i64, i64> = HashMap::new();
+        let big_s = em.push_surf("cz", &[1.0e5]);
+        let mut out = Vec::with_capacity(g.mix.len());
+        for &mid in &g.mix {
+            let uid = *univ_by_mix.entry(mid).or_insert_with(|| {
+                let u = em.alloc_univ();
+                em.push_cell(
+                    mid,
+                    &format!("-{big_s}"),
+                    Some(u),
+                    &format!("{} hex mix={mid}", g.name),
+                );
+                u
+            });
+            out.push(uid);
+        }
+        out
+    } else {
+        return Err(DragonError::Parse(format!(
+            "`{}` HEX grid requires either CELL or MIX entries",
+            g.name
+        )));
+    };
+
+    let side_val = side.ok_or_else(|| {
+        DragonError::Parse(format!("HEX grid `{}` missing SIDE parameter", g.name))
+    })?;
+    let n_per_plane = (slot_univs.len() / nz.max(1)).max(1);
+    let (coords, r_max) = hex_spiral_coords(n_per_plane);
+
+    let sqrt3_half = 3.0_f64.sqrt() * 0.5;
+    let hp = side_val * sqrt3_half;
+    let s0 = em.push_surf("px", &[hp]);
+    let s1 = em.push_surf("px", &[-hp]);
+    let s2 = em.push_surf("p", &[0.5, sqrt3_half, 0.0, hp]);
+    let s3 = em.push_surf("p", &[0.5, sqrt3_half, 0.0, -hp]);
+    let s4 = em.push_surf("p", &[-0.5, sqrt3_half, 0.0, hp]);
+    let s5 = em.push_surf("p", &[-0.5, sqrt3_half, 0.0, -hp]);
+
+    let mut region = format!("-{s0} {s1} -{s2} {s3} -{s4} {s5}");
+    let kz_len = if is_3d {
+        let z_pitch = dz / nz as f64;
+        let sz_hi = em.push_surf("pz", &[0.5 * z_pitch]);
+        let sz_lo = em.push_surf("pz", &[-0.5 * z_pitch]);
+        region.push_str(&format!(" -{sz_hi} {sz_lo}"));
+        nz as i64
+    } else {
+        1
+    };
+
+    let u_lat = em.alloc_univ();
+    let mut coord_to_slot: HashMap<(i64, i64), usize> = HashMap::new();
+    for (idx, &c) in coords.iter().enumerate() {
+        coord_to_slot.insert(c, idx);
+    }
+    let i_lo = -r_max;
+    let i_hi = r_max;
+    let j_lo = -r_max;
+    let j_hi = r_max;
+    let k_lo = 0i64;
+    let k_hi = kz_len - 1;
+
+    let mut fills = Vec::new();
+    for k in k_lo..=k_hi {
+        let plane_base = (k as usize) * n_per_plane;
+        for j in j_lo..=j_hi {
+            for i in i_lo..=i_hi {
+                let target_u = coord_to_slot
+                    .get(&(i, j))
+                    .and_then(|&slot| slot_univs.get(plane_base + slot).copied())
+                    .unwrap_or(u_lat);
+                fills.push(target_u.to_string());
+            }
+        }
+    }
+
+    let lat_cid = em.alloc_cell();
+    em.cells.push(format!(
+        "{lat_cid} 0 {region} u={u_lat} lat=2 imp:n=1 fill={i_lo}:{i_hi} {j_lo}:{j_hi} {k_lo}:{k_hi} {}",
+        fills.join(" ")
+    ));
+
+    let r_env = ((r_max + 1) as f64) * side_val * 2.0;
+    let env_surf = em.push_surf("rcc", &[0.0, 0.0, z0, 0.0, 0.0, dz, r_env]);
+    let env_cid = em.alloc_cell();
+    let fill_clause = if z_mid.abs() > 1e-12 {
+        let tr_id = em.alloc_tr(0.0, 0.0, z_mid);
+        format!("fill={u_lat} ({tr_id})")
+    } else {
+        format!("fill={u_lat}")
+    };
+    em.cells.push(format!(
+        "{env_cid} 0 -{env_surf} {fill_clause} imp:n=1 $ {} hex assembly",
+        g.name
+    ));
+    Ok(vec![env_surf.to_string()])
+}
+
 /// Translate a DRAGON5 CLE-2000 input file containing `GEO:` definitions
-/// into canonical MCNP input text ready for `llevant`.
-pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
+/// into canonical MCNP input text and warnings.
+pub fn dragon_to_mcnp_with_warnings(src: &str) -> Result<DragonTranslation, DragonError> {
     let toks = tokenize(src);
+    let densities = parse_lib_mix_densities(&toks);
+    let warnings: Vec<String> = Vec::new();
     let mut geoms: Vec<DragonGeom> = Vec::new();
     let mut i = 0usize;
 
@@ -1297,8 +1883,23 @@ pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
     for g in geoms {
         global_subs.insert(g.name.to_ascii_uppercase(), g);
     }
+    if !global_subs.is_empty() {
+        let referenced: HashSet<String> =
+            root.cells.iter().map(|c| c.to_ascii_uppercase()).collect();
+        let unreferenced: Vec<String> = global_subs
+            .keys()
+            .filter(|k| !referenced.contains(*k) && !root.sub_geoms.contains_key(*k))
+            .cloned()
+            .collect();
+        if !unreferenced.is_empty() {
+            return Err(DragonError::Parse(format!(
+                "multiple independent `:= GEO:` modules found (unreferenced: {}); select or pass a single root geometry",
+                unreferenced.join(", ")
+            )));
+        }
+    }
 
-    let mut em = McnpEmitter::new();
+    let mut em = McnpEmitter::new(densities);
     let ext_terms: Vec<String> = match root.kind {
         DragonKind::Carcel => {
             let b = emit_carcel(&root, &mut em, None, false)?.unwrap();
@@ -1314,7 +1915,7 @@ pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
         DragonKind::Tube => emit_tube(&root, &mut em)?,
         DragonKind::Hexcel => vec![emit_hexcel(&root, &mut em)?],
         DragonKind::Car2d { nx, ny } => {
-            let b = emit_cartesian_grid(&root, nx, ny, 1, &mut em, &global_subs)?;
+            let b = emit_cartesian_grid(&root, [nx, ny, 1], &mut em, &global_subs, None, false)?;
             vec![
                 format!("-{}", b[0]),
                 b[1].to_string(),
@@ -1325,7 +1926,7 @@ pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
             ]
         }
         DragonKind::Car3d { nx, ny, nz } => {
-            let b = emit_cartesian_grid(&root, nx, ny, nz, &mut em, &global_subs)?;
+            let b = emit_cartesian_grid(&root, [nx, ny, nz], &mut em, &global_subs, None, false)?;
             vec![
                 format!("-{}", b[0]),
                 b[1].to_string(),
@@ -1335,7 +1936,13 @@ pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
                 b[5].to_string(),
             ]
         }
+        DragonKind::Hex2d => emit_hex_grid(&root, false, &mut em, &global_subs)?,
+        DragonKind::Hex3d => emit_hex_grid(&root, true, &mut em, &global_subs)?,
     };
+
+    if em.densities.is_empty() {
+        // Keep informational comment (existing models without LIB:/MIX: omit mass density)
+    }
 
     let grave_id = (em.next_cell_id + 100).max(99999);
     let grave_expr = if ext_terms.len() == 1 {
@@ -1353,6 +1960,18 @@ pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
         "DRAGON5 GEO: `{}` loaded natively by llevant-dragon",
         root.name
     );
+    if em.densities.is_empty() {
+        let _ = writeln!(
+            mcnp,
+            "c DRAGON5 GEO: has no material densities; mass is unset"
+        );
+    } else {
+        let _ = writeln!(
+            mcnp,
+            "c DRAGON5 densities extracted from LIB:/MIX: for {} mixtures",
+            em.densities.len()
+        );
+    }
     if !root.boundaries.is_empty() {
         let bsummary: Vec<String> = root
             .boundaries
@@ -1375,7 +1994,13 @@ pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
         mcnp.push_str(tr);
         mcnp.push('\n');
     }
-    Ok(mcnp)
+    Ok(DragonTranslation { mcnp, warnings })
+}
+
+/// Translate a DRAGON5 CLE-2000 input file containing `GEO:` definitions
+/// into canonical MCNP input text ready for `llevant`.
+pub fn dragon_to_mcnp(src: &str) -> Result<String, DragonError> {
+    dragon_to_mcnp_with_warnings(src).map(|t| t.mcnp)
 }
 
 #[cfg(test)]
@@ -1432,7 +2057,8 @@ T := GEO: :: TUBE 2
 "#;
         let t_mcnp = dragon_to_mcnp(tube).expect("translate TUBE");
         assert!(t_mcnp.contains("cz 0.5"));
-        assert!(t_mcnp.contains("1 10 -1"));
+        assert!(t_mcnp.contains("1 10 1 -1"));
+        assert!(t_mcnp.contains("mass is unset"));
     }
 
     #[test]
@@ -1519,5 +2145,66 @@ H := GEO: :: HEXCEL 2
         let h_mcnp = dragon_to_mcnp(hex).expect("translate SPLITR HEXCEL");
         assert!(h_mcnp.contains("c DRAGON5 boundaries: HBC=COMPLETE REFL"));
         assert!(h_mcnp.contains(&format!("cz {}", fmt_num(0.4 * 0.5_f64.sqrt()))));
+    }
+
+    #[test]
+    fn rejects_sect_turn_bihet_multi_geo_and_tube_in_car2d() {
+        let sect = "G := GEO: :: CARCEL 1 MESHX 0 1 MESHY 0 1 RADIUS 0 0.4 SECT 4 0 MIX 1 2 ;";
+        assert!(dragon_to_mcnp(sect)
+            .unwrap_err()
+            .to_string()
+            .contains("SECT"));
+
+        let bihet = "G := GEO: :: CARCEL 1 MESHX 0 1 MESHY 0 1 RADIUS 0 0.4 BIHET SPHE MIX 1 2 ;";
+        assert!(dragon_to_mcnp(bihet)
+            .unwrap_err()
+            .to_string()
+            .contains("BIHET"));
+
+        let multi = r#"
+G1 := GEO: :: CARCEL 1 MESHX 0 1 MESHY 0 1 RADIUS 0 0.3 MIX 1 2 ;
+G2 := GEO: :: CARCEL 1 MESHX 0 2 MESHY 0 2 RADIUS 0 0.5 MIX 1 2 ;
+"#;
+        assert!(dragon_to_mcnp(multi)
+            .unwrap_err()
+            .to_string()
+            .contains("multiple independent"));
+
+        let tube_car2d = r#"
+ASS := GEO: :: CAR2D 1 1 CELL TB ::: TB := GEO: TUBE 1 RADIUS 0 0.4 MESHZ 0 10 MIX 1 ; ;
+"#;
+        let mcnp = dragon_to_mcnp(tube_car2d).expect("TUBE sub-geometry inside CAR2D");
+        assert!(mcnp.contains("lat=1"), "{mcnp}");
+        assert!(mcnp.contains("TUBE outer void"), "{mcnp}");
+    }
+
+    #[test]
+    fn phase2b_car2d_subgeom_nonuniform_hex_and_lib_densities() {
+        // Non-uniform MESHX + nested CAR2D + LIB:/MIX: densities
+        let deck = r#"
+LIBRARY := LIB: :: MIX 1 600.0 10.4 MIX 2 600.0 DENS 1.0 ;
+INNER := GEO: :: CAR2D 1 1 MESHX 0 1 MESHY 0 1 MIX 2 ;
+PIN := GEO: :: CARCEL 1 MESHX 0 1 MESHY 0 1 RADIUS 0 0.3 MIX 1 2 ;
+ASS := GEO: :: CAR2D 2 1 MESHX 0.0 1.0 3.0 MESHY 0.0 1.0 CELL PIN INNER ;
+"#;
+        let tr = dragon_to_mcnp_with_warnings(deck).expect("translate non-uniform + nested CAR2D");
+        assert!(tr.mcnp.contains("-10.4"), "fuel density: {}", tr.mcnp);
+        assert!(tr.mcnp.contains("-1 "), "mod density: {}", tr.mcnp);
+        assert!(tr.mcnp.contains("slot (0,0,0)"), "{}", tr.mcnp);
+        assert!(tr.mcnp.contains("slot (1,0,0)"), "{}", tr.mcnp);
+
+        // HEX2D / HEX3D with LAT=2
+        let hex2d = r#"
+H := GEO: :: HEXCEL 1 SIDE 1.0 RADIUS 0.0 0.3 MIX 1 2 ;
+ASS := GEO: :: HEX2D 7 SIDE 1.0 CELL H H H H H H H ;
+"#;
+        let h2_mcnp = dragon_to_mcnp(hex2d).expect("translate HEX2D LAT=2");
+        assert!(h2_mcnp.contains("lat=2"), "{h2_mcnp}");
+
+        let hex3d = r#"
+ASS := GEO: :: HEX3D 7 2 SIDE 1.0 MESHZ 0 10 20 MIX 1 1 1 1 1 1 1  2 2 2 2 2 2 2 ;
+"#;
+        let h3_mcnp = dragon_to_mcnp(hex3d).expect("translate HEX3D LAT=2");
+        assert!(h3_mcnp.contains("lat=2"), "{h3_mcnp}");
     }
 }

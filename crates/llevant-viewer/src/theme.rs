@@ -1,8 +1,7 @@
-//! The viewer's look: fonts, a dark and a light palette (neutral grey with
-//! a blue accent; yellow stays for the selection in the views), the colours
-//! of overlays, and the house widgets panels and
-//! overlays are built from, so that every panel looks alike and a restyle
-//! happens here.
+//! The viewer's look: fonts, curated zero-cost dark and light themes
+//! (`Midnight Slate`, `Daylight Studio`, `Nordic Arctic`, `Warm Graphite`,
+//! `High Contrast`, plus `System`), overlays, and the house widgets panels
+//! and overlays are built from.
 //!
 //! Fonts (bundled in `assets/`, see the licence files there): IBM Plex Sans
 //! for the interface, IBM Plex Mono for numbers and data (coordinates,
@@ -10,7 +9,85 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, FontFamily, FontId, Pos2, Stroke, TextStyle, Theme};
+use egui::{Color32, FontFamily, FontId, Pos2, Stroke, TextStyle, Theme, ThemePreference};
+
+/// Curated viewer themes. Every preset maps to a compile-time `const Palette`
+/// applied only on startup or when switched, with zero per-frame cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemePreset {
+    #[default]
+    Midnight,
+    Daylight,
+    Nordic,
+    WarmGraphite,
+    HighContrast,
+    System,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 6] = [
+        ThemePreset::Midnight,
+        ThemePreset::Daylight,
+        ThemePreset::Nordic,
+        ThemePreset::WarmGraphite,
+        ThemePreset::HighContrast,
+        ThemePreset::System,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ThemePreset::Midnight => "dark",
+            ThemePreset::Daylight => "light",
+            ThemePreset::Nordic => "nordic",
+            ThemePreset::WarmGraphite => "graphite",
+            ThemePreset::HighContrast => "contrast",
+            ThemePreset::System => "system",
+        }
+    }
+
+    pub fn parse(s: &str) -> ThemePreset {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" | "daylight" => ThemePreset::Daylight,
+            "nordic" | "nord" => ThemePreset::Nordic,
+            "graphite" | "warm" | "warm-graphite" => ThemePreset::WarmGraphite,
+            "contrast" | "high-contrast" | "hc" => ThemePreset::HighContrast,
+            "system" => ThemePreset::System,
+            _ => ThemePreset::Midnight,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemePreset::Midnight => "Midnight Slate",
+            ThemePreset::Daylight => "Daylight Studio",
+            ThemePreset::Nordic => "Nordic Arctic",
+            ThemePreset::WarmGraphite => "Warm Graphite",
+            ThemePreset::HighContrast => "High Contrast",
+            ThemePreset::System => "System",
+        }
+    }
+
+    pub fn preference(self) -> ThemePreference {
+        match self {
+            ThemePreset::Daylight => ThemePreference::Light,
+            ThemePreset::System => ThemePreference::System,
+            ThemePreset::Midnight
+            | ThemePreset::Nordic
+            | ThemePreset::WarmGraphite
+            | ThemePreset::HighContrast => ThemePreference::Dark,
+        }
+    }
+
+    pub fn preview_palette(self) -> &'static Palette {
+        match self {
+            ThemePreset::Midnight | ThemePreset::System => &DARK,
+            ThemePreset::Daylight => &LIGHT,
+            ThemePreset::Nordic => &NORDIC,
+            ThemePreset::WarmGraphite => &WARM_GRAPHITE,
+            ThemePreset::HighContrast => &HIGH_CONTRAST,
+        }
+    }
+}
 
 /// The colours of one theme.
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +102,7 @@ pub struct Palette {
     pub border: Color32,
     pub text: Color32,
     pub text_weak: Color32,
-    /// The blue: what is active or chosen in the interface.
+    /// Accent: what is active or chosen in the interface.
     pub accent: Color32,
     /// Text on the accent.
     pub on_accent: Color32,
@@ -40,48 +117,172 @@ pub struct Palette {
     pub view: [u8; 3],
 }
 
+/// Midnight Slate (default dark theme).
 pub const DARK: Palette = Palette {
-    base: Color32::from_rgb(24, 25, 27),
-    panel: Color32::from_rgb(35, 36, 40),
-    raised: Color32::from_rgb(46, 48, 53),
-    hover: Color32::from_rgb(57, 59, 65),
-    pressed: Color32::from_rgb(68, 71, 78),
-    border: Color32::from_rgb(58, 60, 66),
-    text: Color32::from_rgb(228, 229, 232),
-    text_weak: Color32::from_rgb(154, 156, 163),
-    accent: Color32::from_rgb(76, 155, 232),
-    on_accent: Color32::from_rgb(8, 18, 30),
-    icon: Color32::from_rgb(110, 168, 232),
-    info: Color32::from_rgb(110, 168, 255),
-    warning: Color32::from_rgb(255, 170, 60),
-    error: Color32::from_rgb(255, 105, 105),
-    view: [38, 40, 44],
+    base: Color32::from_rgb(16, 19, 26),
+    panel: Color32::from_rgb(24, 28, 38),
+    raised: Color32::from_rgb(34, 40, 54),
+    hover: Color32::from_rgb(45, 53, 71),
+    pressed: Color32::from_rgb(55, 65, 86),
+    border: Color32::from_rgb(52, 62, 82),
+    text: Color32::from_rgb(234, 238, 245),
+    text_weak: Color32::from_rgb(148, 160, 180),
+    accent: Color32::from_rgb(56, 189, 248),
+    on_accent: Color32::from_rgb(8, 18, 28),
+    icon: Color32::from_rgb(86, 196, 248),
+    info: Color32::from_rgb(96, 185, 255),
+    warning: Color32::from_rgb(251, 191, 36),
+    error: Color32::from_rgb(248, 113, 113),
+    view: [28, 32, 42],
 };
 
+/// Daylight Studio (default light theme).
 pub const LIGHT: Palette = Palette {
     base: Color32::from_rgb(255, 255, 255),
-    panel: Color32::from_rgb(244, 244, 246),
-    raised: Color32::from_rgb(230, 231, 234),
-    hover: Color32::from_rgb(218, 219, 224),
-    pressed: Color32::from_rgb(205, 207, 213),
-    border: Color32::from_rgb(210, 212, 217),
-    text: Color32::from_rgb(29, 30, 33),
-    text_weak: Color32::from_rgb(104, 107, 115),
-    accent: Color32::from_rgb(47, 123, 214),
+    panel: Color32::from_rgb(245, 247, 250),
+    raised: Color32::from_rgb(233, 237, 243),
+    hover: Color32::from_rgb(221, 227, 236),
+    pressed: Color32::from_rgb(206, 214, 226),
+    border: Color32::from_rgb(206, 213, 224),
+    text: Color32::from_rgb(20, 24, 32),
+    text_weak: Color32::from_rgb(96, 106, 122),
+    accent: Color32::from_rgb(2, 132, 199),
     on_accent: Color32::from_rgb(255, 255, 255),
-    icon: Color32::from_rgb(47, 123, 214),
-    info: Color32::from_rgb(31, 99, 184),
-    warning: Color32::from_rgb(190, 100, 0),
-    error: Color32::from_rgb(200, 30, 30),
-    view: [226, 228, 232],
+    icon: Color32::from_rgb(2, 132, 199),
+    info: Color32::from_rgb(3, 105, 161),
+    warning: Color32::from_rgb(180, 83, 9),
+    error: Color32::from_rgb(220, 38, 38),
+    view: [229, 233, 240],
 };
+
+/// Nordic Arctic slate with frost cyan accent.
+pub const NORDIC: Palette = Palette {
+    base: Color32::from_rgb(36, 41, 51),
+    panel: Color32::from_rgb(46, 52, 64),
+    raised: Color32::from_rgb(59, 66, 82),
+    hover: Color32::from_rgb(67, 76, 94),
+    pressed: Color32::from_rgb(76, 86, 106),
+    border: Color32::from_rgb(72, 82, 102),
+    text: Color32::from_rgb(236, 239, 244),
+    text_weak: Color32::from_rgb(165, 177, 196),
+    accent: Color32::from_rgb(136, 192, 208),
+    on_accent: Color32::from_rgb(30, 36, 46),
+    icon: Color32::from_rgb(129, 161, 193),
+    info: Color32::from_rgb(136, 192, 208),
+    warning: Color32::from_rgb(235, 203, 139),
+    error: Color32::from_rgb(191, 97, 106),
+    view: [42, 48, 60],
+};
+
+/// Warm Graphite with amber accents for low-glare long sessions.
+pub const WARM_GRAPHITE: Palette = Palette {
+    base: Color32::from_rgb(23, 21, 20),
+    panel: Color32::from_rgb(33, 30, 28),
+    raised: Color32::from_rgb(46, 42, 39),
+    hover: Color32::from_rgb(59, 54, 50),
+    pressed: Color32::from_rgb(72, 66, 61),
+    border: Color32::from_rgb(66, 60, 55),
+    text: Color32::from_rgb(240, 234, 226),
+    text_weak: Color32::from_rgb(168, 158, 146),
+    accent: Color32::from_rgb(245, 158, 11),
+    on_accent: Color32::from_rgb(26, 18, 8),
+    icon: Color32::from_rgb(251, 191, 36),
+    info: Color32::from_rgb(125, 186, 245),
+    warning: Color32::from_rgb(251, 191, 36),
+    error: Color32::from_rgb(244, 114, 114),
+    view: [35, 32, 30],
+};
+
+/// High-contrast accessibility theme.
+pub const HIGH_CONTRAST: Palette = Palette {
+    base: Color32::from_rgb(6, 8, 12),
+    panel: Color32::from_rgb(14, 18, 26),
+    raised: Color32::from_rgb(26, 33, 46),
+    hover: Color32::from_rgb(38, 48, 66),
+    pressed: Color32::from_rgb(52, 65, 88),
+    border: Color32::from_rgb(122, 142, 174),
+    text: Color32::from_rgb(252, 253, 255),
+    text_weak: Color32::from_rgb(196, 206, 224),
+    accent: Color32::from_rgb(56, 220, 255),
+    on_accent: Color32::from_rgb(4, 8, 14),
+    icon: Color32::from_rgb(96, 228, 255),
+    info: Color32::from_rgb(115, 210, 255),
+    warning: Color32::from_rgb(255, 212, 59),
+    error: Color32::from_rgb(255, 112, 112),
+    view: [18, 22, 30],
+};
+
+fn preset_id() -> egui::Id {
+    egui::Id::new("llevant_theme_preset")
+}
+
+/// The active preset remembered on this egui context, if explicitly set.
+fn stored_preset(ctx: &egui::Context) -> Option<ThemePreset> {
+    ctx.data(|d| d.get_temp::<ThemePreset>(preset_id()))
+}
+
+/// The active preset remembered on this egui context.
+pub fn current_preset(ctx: &egui::Context) -> ThemePreset {
+    stored_preset(ctx).unwrap_or_default()
+}
 
 /// The palette of the theme shown.
 pub fn palette(ctx: &egui::Context) -> &'static Palette {
-    match ctx.theme() {
-        Theme::Dark => &DARK,
-        Theme::Light => &LIGHT,
+    match stored_preset(ctx) {
+        None | Some(ThemePreset::System) => match ctx.theme() {
+            Theme::Dark => &DARK,
+            Theme::Light => &LIGHT,
+        },
+        Some(ThemePreset::Midnight) => &DARK,
+        Some(ThemePreset::Daylight) => &LIGHT,
+        Some(ThemePreset::Nordic) => &NORDIC,
+        Some(ThemePreset::WarmGraphite) => &WARM_GRAPHITE,
+        Some(ThemePreset::HighContrast) => &HIGH_CONTRAST,
     }
+}
+
+/// Paint a compact 3-tone swatch pill (`base | panel | accent`) for theme pickers.
+pub fn swatch(ui: &mut egui::Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 12.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let w = rect.width() / 3.0;
+    painter.rect_filled(
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + w, rect.bottom())),
+        egui::CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 0,
+            se: 0,
+        },
+        p.base,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + w, rect.top()),
+            egui::pos2(rect.left() + 2.0 * w, rect.bottom()),
+        ),
+        0,
+        p.panel,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(rect.left() + 2.0 * w, rect.top()), rect.max),
+        egui::CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: 3,
+            se: 3,
+        },
+        p.accent,
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(3),
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// The selection and the picked point, in the views (and where the
@@ -121,9 +322,27 @@ pub fn data(text: impl Into<String>) -> egui::RichText {
 /// Fonts, text sizes, spacing and both palettes, for the whole window.
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
-    for (theme, p) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
-        ctx.style_mut_of(theme, |s| style(s, p, theme == Theme::Dark));
+    apply_preset(ctx, ThemePreset::Midnight);
+}
+
+/// Apply a curated [`ThemePreset`] to `ctx`. Runs only when changed — zero per-frame cost.
+pub fn apply_preset(ctx: &egui::Context, preset: ThemePreset) {
+    ctx.data_mut(|d| d.insert_temp(preset_id(), preset));
+    match preset {
+        ThemePreset::Daylight | ThemePreset::System => {
+            ctx.style_mut_of(Theme::Dark, |s| style(s, &DARK, true));
+            ctx.style_mut_of(Theme::Light, |s| style(s, &LIGHT, false));
+        }
+        ThemePreset::Midnight
+        | ThemePreset::Nordic
+        | ThemePreset::WarmGraphite
+        | ThemePreset::HighContrast => {
+            let p = preset.preview_palette();
+            ctx.style_mut_of(Theme::Dark, |s| style(s, p, true));
+            ctx.style_mut_of(Theme::Light, |s| style(s, &LIGHT, false));
+        }
     }
+    ctx.set_theme(preset.preference());
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -198,7 +417,7 @@ fn style(s: &mut egui::Style, p: &Palette, dark: bool) {
     } else {
         egui::Visuals::light()
     };
-    let r = egui::CornerRadius::same(4);
+    let r = egui::CornerRadius::same(5);
     v.panel_fill = p.panel;
     v.window_fill = p.panel;
     v.window_stroke = Stroke::new(1.0, p.border);
@@ -212,8 +431,8 @@ fn style(s: &mut egui::Style, p: &Palette, dark: bool) {
     v.selection.stroke = Stroke::new(1.0, p.on_accent);
     v.text_cursor.stroke = Stroke::new(2.0, p.accent);
     v.slider_trailing_fill = true;
-    v.window_corner_radius = egui::CornerRadius::same(6);
-    v.menu_corner_radius = egui::CornerRadius::same(6);
+    v.window_corner_radius = egui::CornerRadius::same(7);
+    v.menu_corner_radius = egui::CornerRadius::same(7);
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.panel;
@@ -230,10 +449,10 @@ fn style(s: &mut egui::Style, p: &Palette, dark: bool) {
         wv.weak_bg_fill = fill;
         wv.corner_radius = r;
         wv.fg_stroke = Stroke::new(1.5, p.text);
-        wv.bg_stroke = Stroke::NONE;
+        wv.bg_stroke = Stroke::new(1.0, p.border);
     }
-    w.hovered.bg_stroke = Stroke::new(1.0, p.accent.gamma_multiply(0.6));
-    w.active.bg_stroke = Stroke::new(1.0, p.accent);
+    w.hovered.bg_stroke = Stroke::new(1.2, p.accent.gamma_multiply(0.75));
+    w.active.bg_stroke = Stroke::new(1.2, p.accent);
     w.noninteractive.corner_radius = r;
 }
 

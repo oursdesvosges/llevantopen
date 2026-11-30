@@ -141,6 +141,14 @@ def from_openmc(
 
         if hasattr(obj, "export_to_xml"):
             obj.export_to_xml(str(tmp / "geometry.xml"))
+            if hasattr(obj, "get_all_materials"):
+                mats_dict = obj.get_all_materials()
+                if mats_dict:
+                    import openmc as _openmc_mod  # type: ignore
+
+                    _openmc_mod.Materials(mats_dict.values()).export_to_xml(
+                        str(tmp / "materials.xml")
+                    )
             mcnp_text = _translate_path(tmp)
             return from_text(
                 mcnp_text, tolerance=tolerance, world_half_size=world_half_size, grid=grid

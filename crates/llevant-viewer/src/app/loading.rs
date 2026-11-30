@@ -94,6 +94,9 @@ pub fn upload(
         }
     };
     let start = Instant::now();
+    if adapter.get_info().backend == wgpu::Backend::Gl {
+        return Err("GPU raytracing is disabled on the OpenGL/GLES backend; using CPU".into());
+    }
     stage("waiting for the GPU");
     let _one = UPLOADING.lock().unwrap_or_else(|e| e.into_inner());
     stage("opening the GPU");

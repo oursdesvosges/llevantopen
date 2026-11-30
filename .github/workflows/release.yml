@@ -161,7 +161,7 @@ jobs:
         working-directory: crates/llevant-py
         shell: bash
         run: |
-          python -m pip install dist/*.whl pytest pytest-timeout mypy
+          python -m pip install dist/*.whl pytest pytest-timeout mypy h5py
           # One line per test, and a test that hangs fails with its stack.
           python -m pytest tests -x -v --timeout 600
       - uses: actions/upload-artifact@v4

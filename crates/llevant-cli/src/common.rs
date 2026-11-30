@@ -22,26 +22,35 @@ pub(crate) fn load(path: &std::path::Path, open: &Open) -> Result<Model, String>
     let mut m = llevant_scene::store::Store::from_env()
         .load(path, &opts, None)
         .map_err(err)?;
-    eprintln!(
-        "loaded {} ({} cells) in {:.1} s",
-        path.display(),
-        m.cells().len(),
-        t.elapsed().as_secs_f64()
+    open.log(
+        "load",
+        &format!(
+            "loaded {} ({} cells) in {:.1} s",
+            path.display(),
+            m.cells().len(),
+            t.elapsed().as_secs_f64()
+        ),
     );
     if let Some(u) = open.universe {
         let t = Instant::now();
         m = m.universe(u, open.cut()?, opts.grid).map_err(err)?;
-        eprintln!(
-            "opened universe {u} ({} cells) in {:.1} s",
-            m.cells().len(),
-            t.elapsed().as_secs_f64()
+        open.log(
+            "universe",
+            &format!(
+                "opened universe {u} ({} cells) in {:.1} s",
+                m.cells().len(),
+                t.elapsed().as_secs_f64()
+            ),
         );
     }
     if !m.diagnostics().is_empty() {
-        eprintln!(
-            "{} diagnostics (llevant info {} lists them)",
-            m.diagnostics().len(),
-            path.display()
+        open.log(
+            "diagnostics",
+            &format!(
+                "{} diagnostics (llevant info {} lists them)",
+                m.diagnostics().len(),
+                path.display()
+            ),
         );
     }
     Ok(m)
@@ -65,7 +74,12 @@ pub(crate) fn vec3(s: &str, what: &str) -> Result<[f64; 3], String> {
     Ok([v[0], v[1], v[2]])
 }
 
-pub(crate) fn region(m: &Model, s: &Option<String>, scope: Scope) -> Result<Aabb, String> {
+pub(crate) fn region(
+    m: &Model,
+    s: &Option<String>,
+    scope: Scope,
+    open: &Open,
+) -> Result<Aabb, String> {
     match s {
         Some(s) => {
             let v = numbers(s, 6, "region")?;
@@ -84,11 +98,14 @@ pub(crate) fn region(m: &Model, s: &Option<String>, scope: Scope) -> Result<Aabb
             if !b.is_finite() || b.is_empty() {
                 return Err("could not find the model's extent; give --region".into());
             }
-            eprintln!(
-                "extent {:.1?} .. {:.1?} (measured in {:.2} s; --region to change)",
-                b.lo,
-                b.hi,
-                t.elapsed().as_secs_f64()
+            open.log(
+                "extent",
+                &format!(
+                    "extent {:.1?} .. {:.1?} (measured in {:.2} s; --region to change)",
+                    b.lo,
+                    b.hi,
+                    t.elapsed().as_secs_f64()
+                ),
             );
             Ok(b)
         }
@@ -97,18 +114,21 @@ pub(crate) fn region(m: &Model, s: &Option<String>, scope: Scope) -> Result<Aabb
 
 /// The box framing the cells of `q`: around every instance of each
 /// ([`bounds::selection_box`]).
-pub(crate) fn framing(m: &Model, x: &ModelIndex, q: &Query) -> Result<Aabb, String> {
+pub(crate) fn framing(m: &Model, x: &ModelIndex, q: &Query, open: &Open) -> Result<Aabb, String> {
     let t = Instant::now();
     let set = q
         .resolve(m, x)
         .map_err(|e| format!("--isolate `{q}`: {e}"))?;
     let b = bounds::selection_box(m, &set)
         .ok_or_else(|| format!("--isolate `{q}`: the cells are nowhere; give --region"))?;
-    eprintln!(
-        "framing the cells isolated: {} .. {} (boxed in {:.2} s; --region to change)",
-        fmt_point(b.lo),
-        fmt_point(b.hi),
-        t.elapsed().as_secs_f64()
+    open.log(
+        "framing",
+        &format!(
+            "framing the cells isolated: {} .. {} (boxed in {:.2} s; --region to change)",
+            fmt_point(b.lo),
+            fmt_point(b.hi),
+            t.elapsed().as_secs_f64()
+        ),
     );
     Ok(b)
 }

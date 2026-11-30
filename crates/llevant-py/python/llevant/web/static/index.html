@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Llevant CAD &amp; Neutronics Studio</title>
+<script>
+(function(){try{var t=localStorage.getItem("llevant_theme");var valid=["midnight","daylight","nordic","graphite","contrast"];document.documentElement.dataset.theme=valid.indexOf(t)>=0?t:"midnight";}catch(e){document.documentElement.dataset.theme="midnight";}})();
+</script>
+<style>
+__STUDIO_CSS__
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="top-left">
+    <div class="brand-lockup">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" stroke="currentColor" stroke-width="2" fill="none"/>
+        <polygon points="12,7 17,10 17,15 12,18 7,15 7,10" fill="currentColor" opacity="0.32"/>
+      </svg>
+      LLEVANT
+    </div>
+    <select id="modelSelect" style="max-width:255px" title="Select model"></select>
+    <span id="modelCodeBadge" class="code-badge">OpenMC XML</span>
+  </div>
+  <div class="top-center">
+    <div id="wsTabs" class="seg" title="Workspace workflow">
+      <button class="active" data-ws="explore">Explore</button>
+      <button data-ws="qa">Check QA</button>
+      <button data-ws="results">Results</button>
+      <button data-ws="lost">Lost &amp; Export</button>
+    </div>
+    <div id="layoutSeg" class="seg" title="Viewport layout">
+      <button class="active" data-layout-btn="split">Split</button>
+      <button data-layout-btn="3d">3D</button>
+      <button data-layout-btn="2d">2D</button>
+    </div>
+  </div>
+  <div class="top-right">
+    <div id="themeSwatches" class="theme-swatches" title="Zero-cost colour themes (T to cycle)">
+      <button class="swatch-btn" data-theme-pick="midnight" title="Midnight Slate" style="background:linear-gradient(135deg,#111726 55%,#38bdf8 55%)"></button>
+      <button class="swatch-btn" data-theme-pick="daylight" title="Daylight Studio" style="background:linear-gradient(135deg,#ffffff 55%,#0284c7 55%)"></button>
+      <button class="swatch-btn" data-theme-pick="nordic" title="Nordic Arctic" style="background:linear-gradient(135deg,#2e3440 55%,#88c0d0 55%)"></button>
+      <button class="swatch-btn" data-theme-pick="graphite" title="Warm Graphite" style="background:linear-gradient(135deg,#1d1a17 55%,#f59e0b 55%)"></button>
+      <button class="swatch-btn" data-theme-pick="contrast" title="High Contrast" style="background:linear-gradient(135deg,#030508 55%,#38dcff 55%)"></button>
+      <select id="themeSelect" aria-label="Theme">
+        <option value="midnight">Midnight</option>
+        <option value="daylight">Daylight</option>
+        <option value="nordic">Nordic</option>
+        <option value="graphite">Graphite</option>
+        <option value="contrast">Contrast</option>
+      </select>
+    </div>
+    <button id="btnToggleLeft" class="chip-active" title="Toggle Outliner">&#9776; Scene</button>
+    <button id="btnToggleRight" class="chip-active" title="Toggle Inspector">Inspector</button>
+    <button class="primary" id="btnQaCheck">Run QA</button>
+    <button class="accent" id="btnShowcase">Showcase</button>
+    <button id="btnKeys" title="Keyboard shortcuts (?)">?</button>
+  </div>
+</header>
+
+<div class="studio">
+  <aside id="leftRail" class="rail">
+    <div class="rail-scroll">
+      <div class="card">
+        <div class="card-title"><span>Model Telemetry</span><span id="extentBadge" class="mono">-</span></div>
+        <div id="kpiGrid" class="kpi-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Shading Mode</span></div>
+        <select id="colourSelect" style="display:none">
+          <option value="realistic">Realistic PBR</option>
+          <option value="material">By Material</option>
+          <option value="cell">By Cell ID</option>
+          <option value="density">Log Density</option>
+          <option value="universe">By Universe</option>
+        </select>
+        <div id="colourPills" class="pill-grid">
+          <button class="pill-btn active" data-colour="realistic">Realistic</button>
+          <button class="pill-btn" data-colour="material">Material</button>
+          <button class="pill-btn" data-colour="cell">Cell</button>
+          <button class="pill-btn" data-colour="density">Density</button>
+          <button class="pill-btn" data-colour="universe">Universe</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>3D Cutaway Plane</span></div>
+        <select id="cutSelect" style="display:none">
+          <option value="y_neg">Cutaway Y &lt; 0</option>
+          <option value="wedge90">90° Wedge Cut</option>
+          <option value="x_neg">Cutaway X &lt; 0</option>
+          <option value="z_pos">Cutaway Z &gt; 0</option>
+          <option value="none">Full Solid</option>
+        </select>
+        <div id="cutPills" class="pill-grid">
+          <button class="pill-btn active" data-cut="y_neg">Y &lt; 0</button>
+          <button class="pill-btn" data-cut="wedge90">90&deg; Wedge</button>
+          <button class="pill-btn" data-cut="x_neg">X &lt; 0</button>
+          <button class="pill-btn" data-cut="z_pos">Z &gt; 0</button>
+          <button class="pill-btn" data-cut="none">Solid</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Materials Outliner</span><span id="matCountLbl" class="mono">0</span></div>
+        <div id="matList" class="mat-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title" style="cursor:pointer" id="filterHeaderRow">
+          <span>Rules &amp; Path Filters</span>
+          <span style="display:flex;align-items:center;gap:5px">
+            <span id="filterCount" class="count-pill empty">0</span>
+            <button id="btnToggleFilters" style="padding:1px 6px;font-size:10px">Edit</button>
+          </span>
+        </div>
+        <div id="filterDrawer" class="filter-drawer">
+          <div style="display:flex;gap:4px">
+            <input type="text" id="customModelInput" placeholder="Custom model path..." style="flex:1;min-width:0" />
+            <button id="btnLoadCustom">Load</button>
+          </div>
+          <input type="text" id="hideMatInput" placeholder="Hide mat IDs (6,5)" />
+          <input type="text" id="hideRuleInput" placeholder='Hide rule (label "Cryostat")' />
+          <input type="text" id="isolateInput" placeholder='Isolate (u 1, label "Fuel")' />
+          <input type="text" id="ghostInput" placeholder='Ghost (label "Sleeve")' />
+          <div style="display:flex;gap:4px">
+            <input type="text" id="universeInput" placeholder="Universe ID" style="flex:1;min-width:0" />
+            <input type="text" id="levelInput" placeholder="Level N" style="width:72px" />
+          </div>
+          <input type="text" id="cutBoxInput" placeholder="Cut box x0,y0,z0,x1,y1,z1" />
+          <div class="chk-row">
+            <label class="chk"><input type="checkbox" id="chkOutline" checked /> Outlines</label>
+            <label class="chk"><input type="checkbox" id="chkAo" checked /> SSAO</label>
+            <label class="chk"><input type="checkbox" id="chkOrtho" /> Ortho</label>
+            <label class="chk"><input type="checkbox" id="chkVoid" /> Void</label>
+            <label class="chk"><input type="checkbox" id="chkGpu" /> GPU</label>
+          </div>
+          <div style="display:flex;gap:5px">
+            <button class="primary" id="btnApplyRules" style="flex:1">Apply View</button>
+            <button id="btnClearFilters">Reset</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <main id="centerStage" class="center-stage" data-layout="split">
+    <section id="pane3d" class="pane">
+      <div class="panel-hdr">
+        <span class="hdr-accent">3D Analytical Viewport <span class="muted" style="font-weight:500">· Drag Orbit · Scroll Zoom</span></span>
+        <span id="renderTiming" class="badge">Ready</span>
+      </div>
+      <div id="renderProgress" class="load-bar"></div>
+      <div id="viewport3d" class="viewport">
+        <img id="img3d" alt="3D Render" />
+        <div class="float-pill float-tl">
+          <button id="quickOutline" class="on" title="Toggle 3D edge outlines">Outlines</button>
+          <button id="quickAo" class="on" title="Toggle SSAO crevice shading">SSAO</button>
+          <button id="quickOrtho" title="Toggle orthographic camera">Ortho</button>
+          <button id="quickVoid" title="Show/hide void cells">Void</button>
+        </div>
+        <div class="float-pill float-tr">
+          <button data-preset="iso">Iso</button>
+          <button data-preset="front">Front</button>
+          <button data-preset="side">Side</button>
+          <button data-preset="top">Top</button>
+          <button id="btnResetCam" title="Reset camera (R)">Reset</button>
+        </div>
+        <div id="camHud" class="hud">az=-40° el=24° zoom=1.00x</div>
+      </div>
+    </section>
+
+    <div id="viewSplitter" class="splitter" title="Drag to resize panes"></div>
+
+    <section id="pane2d" class="pane">
+      <div class="panel-hdr">
+        <span class="hdr-accent">2D Cross-Section Slicer</span>
+        <span id="sliceTiming" class="badge">-</span>
+      </div>
+      <div id="sliceProgress" class="load-bar"></div>
+      <div class="slice-bar">
+        <select id="sliceAxis" style="display:none">
+          <option value="z">XY (Z=const)</option>
+          <option value="y">XZ (Y=const)</option>
+          <option value="x">YZ (X=const)</option>
+        </select>
+        <div id="axisSeg" class="seg">
+          <button class="active" data-axis="z">XY</button>
+          <button data-axis="y">XZ</button>
+          <button data-axis="x">YZ</button>
+        </div>
+        <input type="range" id="sliceSlider" min="-120" max="120" step="1" value="0" />
+        <span id="sliceOffsetLbl" class="offset-chip">0.0</span>
+        <select id="outlineSelect" title="Slice outlines">
+          <option value="cell">Outline: Cell</option>
+          <option value="material">Outline: Material</option>
+          <option value="universe">Outline: Universe</option>
+          <option value="none">No Outline</option>
+        </select>
+        <select id="clickMode" title="Click action">
+          <option value="locate">Locate</option>
+          <option value="trace">2-Pt Ruler</option>
+        </select>
+      </div>
+      <div id="sliceViewport" class="viewport" style="cursor:crosshair">
+        <div class="slice-stage">
+          <img id="imgSlice" alt="2D Slice" />
+          <svg id="sliceOverlay"></svg>
+        </div>
+        <div id="sliceHud" class="hud">Click slice to locate point or measure chord</div>
+      </div>
+    </section>
+  </main>
+
+  <aside id="rightRail" class="rail">
+    <div class="tabs">
+      <button class="tab active" data-tab="info">Info</button>
+      <button class="tab" data-tab="locate">Locate &amp; Trace</button>
+      <button class="tab" data-tab="volumes">Volumes &amp; QA</button>
+      <button class="tab" data-tab="fingerprint">Diff &amp; Bbox</button>
+      <button class="tab" data-tab="field">Field</button>
+      <button class="tab" data-tab="lost">Lost &amp; MCNP</button>
+    </div>
+
+    <div id="tab-info" class="tab-body active">
+      <div class="insp-scroll">
+        <div id="boundsCard" class="card">
+          <div class="card-title"><span>Bounding Box (cm)</span></div>
+          <div id="boundsRows" class="mono muted" style="font-size:11px;line-height:1.5">Loading bounds...</div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>PBR Material Looks</span></div>
+          <div id="matCards" style="display:flex;flex-direction:column;gap:5px"></div>
+        </div>
+        <details>
+          <summary>Raw Model Report</summary>
+          <pre id="infoPre">Loading model info...</pre>
+        </details>
+      </div>
+    </div>
+
+    <div id="tab-locate" class="tab-body">
+      <div class="tool-row">
+        <input type="text" id="locCoords" value="0, 0, 0" style="width:110px" />
+        <button id="btnLocate">Locate</button>
+        <input type="text" id="traceFrom" value="-50, 0, 0" style="width:76px" />
+        <input type="text" id="traceTo" value="50, 0, 0" style="width:76px" />
+        <button class="primary" id="btnTrace">Trace</button>
+      </div>
+      <div class="insp-scroll">
+        <div id="hitCard" class="card">
+          <div class="card-title"><span>Point Classification</span></div>
+          <div id="hitBody" class="muted">Click any point on the 2D slice or press Locate.</div>
+        </div>
+        <div id="traceCard" class="card" style="display:none">
+          <div class="card-title"><span>Analytical Ray Chords</span><span id="traceTotal" class="mono"></span></div>
+          <div id="traceBar" class="trace-strip"></div>
+          <div id="traceTable" style="display:flex;flex-direction:column;gap:4px"></div>
+        </div>
+        <details>
+          <summary>Raw Locate / Trace Output</summary>
+          <pre id="locatePre">Click anywhere on the 2D slice or enter coordinates above.</pre>
+        </details>
+      </div>
+    </div>
+
+    <div id="tab-volumes" class="tab-body">
+      <div class="tool-row">
+        <select id="volBy">
+          <option value="material">By Material</option>
+          <option value="cell">By Cell</option>
+          <option value="universe">By Universe</option>
+          <option value="label">By Label</option>
+        </select>
+        <input type="text" id="volH" placeholder="h auto" style="width:58px" />
+        <input type="text" id="volRelSigma" placeholder="rel_sigma" style="width:68px" />
+        <label class="chk"><input type="checkbox" id="chkVolMass" checked /> Mass</label>
+        <button class="primary" id="btnVolumes">Volumes</button>
+        <button id="btnCheckQaTab">Check QA</button>
+      </div>
+      <div class="insp-scroll">
+        <div id="qaBanner" class="card">
+          <div class="row-top">
+            <strong style="font-size:11.5px">Geometry QA Status</strong>
+            <span id="qaBadge" class="status-pill">Idle</span>
+          </div>
+          <div id="qaSummary" class="muted" style="font-size:11px">Run QA Check to sweep for overlaps and gaps.</div>
+        </div>
+        <div id="volChartCard" class="card" style="display:none">
+          <div class="card-title"><span>Stochastic Volume Share</span><span id="volStepLbl" class="mono"></span></div>
+          <div id="volChart" style="display:flex;flex-direction:column;gap:5px"></div>
+        </div>
+        <details open>
+          <summary>Volumes &amp; QA Log</summary>
+          <pre id="volPre">Click "Volumes" or "Check QA".</pre>
+        </details>
+      </div>
+    </div>
+
+    <div id="tab-fingerprint" class="tab-body">
+      <div class="tool-row">
+        <button class="primary" id="btnFingerprint">Fingerprints</button>
+        <input type="text" id="diffCompareInput" placeholder="Diff model ID/path" style="flex:1;min-width:100px" />
+        <button id="btnDiff">Diff</button>
+      </div>
+      <div class="tool-row">
+        <input type="text" id="bboxRuleInput" placeholder='Bbox rule (label "Tungsten")' style="flex:1" />
+        <button id="btnBbox">Bbox</button>
+      </div>
+      <pre id="fpPre">Run structural fingerprints, revision diffs, or rule bounding boxes.</pre>
+    </div>
+
+    <div id="tab-field" class="tab-body">
+      <div class="tool-row">
+        <input type="text" id="fieldPathInput" placeholder="CSV / meshtal / MCTAL / statepoint.h5" style="flex:1;min-width:130px" />
+        <button id="btnInspectTallies" title="Inspect tallies in OpenMC .h5">Inspect .h5</button>
+        <button class="accent" id="btnDemoField">Demo Flux</button>
+        <button id="btnClearField">Clear</button>
+      </div>
+      <div class="tool-row">
+        <input type="text" id="tallyInput" placeholder="Tally ID" style="width:64px" />
+        <input type="text" id="tallyScoreInput" placeholder="Score (flux)" style="flex:1;min-width:68px" />
+        <input type="text" id="tallyNuclideInput" placeholder="Nuclide" style="width:70px" />
+        <input type="text" id="tallyEnergyInput" placeholder="Energy" style="width:64px" />
+        <input type="text" id="tallyParticleInput" placeholder="Particle" style="width:66px" />
+        <label class="chk"><input type="checkbox" id="chkFieldError" /> Rel Err</label>
+      </div>
+      <div class="tool-row">
+        <select id="rampSelect">
+          <option value="viridis">viridis</option>
+          <option value="turbo">turbo</option>
+          <option value="inferno">inferno</option>
+          <option value="grey">grey</option>
+        </select>
+        <select id="scaleModeSelect">
+          <option value="auto">Auto</option>
+          <option value="log">Log</option>
+          <option value="linear">Linear</option>
+        </select>
+        <input type="text" id="opacityInput" value="1.0" title="Opacity (0..1)" style="width:46px" />
+        <button class="primary" id="btnApplyField">Apply</button>
+      </div>
+      <div style="padding:7px 8px;background:var(--surface-2);border-bottom:1px solid var(--border)">
+        <div id="rampPreview" class="ramp-bar"></div>
+      </div>
+      <pre id="fieldPre">Load CSV, MCNP meshtal/MCTAL, or OpenMC statepoint.h5, or generate a 1-click flux overlay.</pre>
+    </div>
+
+    <div id="tab-lost" class="tab-body">
+      <div class="tool-row">
+        <input type="text" id="lostCoordsInput" value="0, 0, 0" style="width:108px" />
+        <input type="text" id="lostRadiusInput" value="1.0" style="width:46px" />
+        <button class="primary" id="btnDiagnoseLost">Diagnose</button>
+        <button id="btnConvertMcnp">To MCNP</button>
+        <button id="btnCopyMcnp" style="display:none">Copy</button>
+        <button id="btnDownloadMcnp" style="display:none">.i</button>
+      </div>
+      <div style="padding:0 8px 6px 8px">
+        <textarea id="lostPointsInput" rows="3" placeholder="Optional multi-line MCNP/OpenMC lost log or x y z lines..." style="width:100%;resize:vertical;font-family:var(--mono);font-size:11px"></textarea>
+      </div>
+      <pre id="lostPre">Inspect lost-particle neighbourhoods or export canonical MCNP geometry cards.</pre>
+    </div>
+  </aside>
+</div>
+
+
+<div id="showcaseModal" class="modal-backdrop">
+  <div class="modal-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="color:var(--accent);font-size:14px;">Llevant Use-Case Video Showcase (OpenMC · TRIPOLI-4 · DRAGON5 · MCNP)</strong>
+      <button id="btnCloseShowcase">Close</button>
+    </div>
+    <video id="showcaseVideo" src="/showcase.mp4" controls autoplay loop playsinline style="width:100%;max-height:76vh;border-radius:8px;background:#000;"></video>
+  </div>
+</div>
+<div id="keysModal" class="modal-backdrop">
+  <div class="modal-card" style="max-width:540px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="color:var(--accent);font-size:14px;">Keyboard Shortcuts</strong>
+      <button id="btnCloseKeys">Close</button>
+    </div>
+    <div class="key-grid">
+      <div class="key-row"><span>Reset 3D camera</span><kbd>R</kbd></div>
+      <div class="key-row"><span>Toggle rules drawer</span><kbd>F</kbd></div>
+      <div class="key-row"><span>Cycle 5 themes</span><kbd>T</kbd></div>
+      <div class="key-row"><span>Run geometry QA</span><kbd>Q</kbd></div>
+      <div class="key-row"><span>Cutaway modes</span><kbd>1 – 5</kbd></div>
+      <div class="key-row"><span>Close modals</span><kbd>Esc</kbd></div>
+    </div>
+  </div>
+</div>
+<script>
+__STUDIO_JS__
+</script>
+</body>
+</html>

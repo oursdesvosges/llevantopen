@@ -165,17 +165,20 @@ composition; and add new cells, surfaces and materials. Each edit is checked for
 gaps and overlaps where it is.
 
 Edits are **not written to your file until you Save** (in the banner that lists
-them), and can be undone with **Undo edit**. If your input is assembled from other
-files, copy the changed cards back into the sources: **Copy changed cards** in the
-banner gives them before and after.
+them), and can be undone with **Undo edit**. Translated non-MCNP inputs (OpenMC XML,
+TRIPOLI-4, DRAGON5) and directory models cannot overwrite their source files in
+place — use **Save as MCNP…** to write a translated MCNP deck (`<stem>.mcnp.i`). If
+your input is assembled from other files, copy the changed cards back into the
+sources: **Copy changed cards** in the banner gives them before and after.
 
 ## Save what you see
 
 - **Ctrl+S** saves the view (camera, slice, what is hidden, colours, cuts, pins) to
   `model.i.view.json`, next to the input; it opens that way next time.
 - **Places** (Explore) keeps named views to go back to, and pinned points with notes.
-- The **File** menu exports the 3D view or the slice as a PNG, and copies the
-  `llevant render` command that draws the same view.
+- The **File** menu exports the 3D view or the slice as a PNG or SVG via a Save As
+  dialog, and copies the `llevant render` command (including `--no-ao` and
+  `--no-outline` when turned off) that draws the same view.
 
 ## Without a graphics card
 

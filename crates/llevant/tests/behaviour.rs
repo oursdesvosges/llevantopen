@@ -187,7 +187,8 @@ fn diagnostics_name_their_subject() {
     assert!(m.diagnostics()[0].to_string().starts_with("line 3: "));
 }
 
-/// Cell parameters given on data cards are not read: say so, with the line.
+/// Unhandled cell-parameter data cards (vertical `#` format, array fills) are
+/// still reported with their line number.
 #[test]
 fn cell_parameter_data_cards_are_reported() {
     let m = model(
@@ -197,7 +198,9 @@ fn cell_parameter_data_cards_are_reported() {
 
 1 so 2
 
-imp:n 1 0
+#imp:n
+      1
+      0
 ",
     );
     let d: Vec<_> = m
@@ -338,4 +341,134 @@ fn no_problem_box_without_a_bounded_graveyard() {
     );
     assert!(m.problem_box().is_none());
     assert_eq!(cell_at(&m, [-1e8, 0.0, 0.0]), (Status::Inside, Some(2)));
+}
+
+#[test]
+fn data_card_cell_parameters_and_metadata_are_applied() {
+    let m = model(
+        "t
+1 1 -1.0 -1
+2 0 -2 1
+3 0 -3
+4 0 3
+9 0 2
+
+1 so 1
+2 so 5
+*3 px 10
++4 px -10
+5 -1 px 0
+
+m1 1001.80c 2 8016.80c 1
+mt1 lwtr.20t
+tr1 10 0 0
+imp:n 1 1 1 1 0
+u 0 0 5 5 0
+fill 0 1j 0 0 0
+lat 0 0 0 0 0
+trcl 0 0 1 0 0
+tmp 2.53e-8 4j
+",
+    );
+    assert!(m.diagnostics().is_empty(), "{:?}", m.diagnostics());
+    assert_eq!(m.source_format(), llevant::SourceFormat::Mcnp);
+    assert_eq!(
+        m.surface_boundary(3),
+        Some(llevant::SurfaceBoundary::Reflective)
+    );
+    assert_eq!(m.surface_boundary(4), Some(llevant::SurfaceBoundary::White));
+    assert_eq!(
+        m.surface_boundary(5),
+        Some(llevant::SurfaceBoundary::Periodic(1))
+    );
+    assert_eq!(m.material_sab(1), Some(&["lwtr.20t".to_owned()][..]));
+    // Cell 9 has imp:n=0 from data card
+    assert!(m.cell(4).imp_zero);
+    // Cell 1 has temperature ~ 293.6 K
+    let tk = m.cell(0).temperature_k.unwrap();
+    assert!((tk - 293.6).abs() < 1.0, "temperature_k={tk}");
+    // Cell 2 filled with universe 5; point inside sphere 1 sees cell 1
+    assert_eq!(cell_at(&m, [0.0, 0.0, 0.0]), (Status::Inside, Some(1)));
+    assert_eq!(cell_at(&m, [100.0, 0.0, 0.0]), (Status::Inside, Some(9)));
+
+    // Scalar fill on data card + inline precedence
+    let mf = model(
+        "t
+1 0 -1
+2 0 -2 3 u=5
+3 0 -3 u=5
+4 0 1
+
+1 rpp -2 2 -2 2 -2 2
+2 rpp -2 2 -2 2 -2 2
+3 rpp -1 1 -1 1 -1 1
+
+imp:n 1 1 1 0
+u 0 5 5 0
+fill 5 3j
+",
+    );
+    assert!(mf.diagnostics().is_empty(), "{:?}", mf.diagnostics());
+    // Cell 1 gets fill=5 from data card -> origin sees nested cell 3
+    let lbl = mf.classify_point([0.0, 0.0, 0.0]);
+    assert_eq!(lbl.status, Status::Inside);
+    assert_eq!(mf.cell(lbl.cell().unwrap()).id, 3);
+}
+
+#[test]
+fn read_file_include_expansion_and_cycle_detection() {
+    let dir = std::env::temp_dir().join(format!("llevant_read_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let surf_file = dir.join("surfs.i");
+    std::fs::write(&surf_file, "1 so 2\n").unwrap();
+    let main_file = dir.join("main.i");
+    std::fs::write(
+        &main_file,
+        "test read\n1 0 -1 imp:n=1\n9 0 1 imp:n=0\n\nread file=surfs.i noecho\n\n",
+    )
+    .unwrap();
+
+    let m = Model::load(&main_file, &Options::default(), None).unwrap();
+    assert!(m.diagnostics().is_empty(), "{:?}", m.diagnostics());
+    assert_eq!(cell_at(&m, [0.0, 0.0, 0.0]), (Status::Inside, Some(1)));
+    assert_eq!(cell_at(&m, [5.0, 0.0, 0.0]), (Status::Inside, Some(9)));
+
+    // Cycle check
+    let cyc_a = dir.join("a.i");
+    let cyc_b = dir.join("b.i");
+    std::fs::write(&cyc_a, "c cycle\nread file=b.i\n").unwrap();
+    std::fs::write(&cyc_b, "read file=a.i\n").unwrap();
+    let err = Model::load(&cyc_a, &Options::default(), None)
+        .err()
+        .expect("cyclic include should error");
+    assert!(err.to_string().contains("cyclic"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extent_problem_box_is_tight() {
+    let m = model(
+        "flush box
+1 1 -1.0 -1 imp:n=1
+9 0 1 imp:n=0
+
+1 rpp -5 5 -5 5 -5 5
+
+m1 1001.80c 1
+",
+    );
+    let ext = m.extent(llevant::Scope::Problem, 64);
+    assert!(
+        ext.lo.iter().all(|x| (-5.0..=-4.99999).contains(x)),
+        "lo={:?}",
+        ext.lo
+    );
+    assert!(
+        ext.hi.iter().all(|x| (4.99999..=5.0).contains(x)),
+        "hi={:?}",
+        ext.hi
+    );
 }

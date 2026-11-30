@@ -7,13 +7,13 @@ use llevant::{Axis, Depth, Scope, Slice};
 use llevant_render::colours::{self, Paint};
 use llevant_render::png::write_png;
 
-use crate::args::{Colour, LookArgs, Open, OutlineBy};
+use crate::args::{Colour, LookArgs, Open, OutFormat, OutlineBy};
 use crate::common::{csv_field, err, load, region};
 use crate::field::{with_bar, FieldArgs};
 
 #[derive(clap::Args)]
 pub(crate) struct SliceArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     /// The plane: x=…, y=… or z=….
     #[arg(long, allow_hyphen_values = true)]
@@ -56,6 +56,9 @@ pub(crate) struct SliceArgs {
     /// The PNG image to write.
     #[arg(short, long)]
     output: PathBuf,
+    /// Output format: text (default) or JSON summary.
+    #[arg(long, value_enum, default_value = "text")]
+    pub(crate) format: OutFormat,
 }
 
 impl SliceArgs {
@@ -73,20 +76,20 @@ impl SliceArgs {
             looks,
             fields,
             output,
+            format,
         } = self;
         let m = load(&model, open)?;
         let looks = looks.looks(&m)?;
         let field = fields.field(&m, &model)?;
         let (axis, at) = parse_plane(&plane)?;
-        let s = Slice::axis(axis, at, &region(&m, &r, Scope::Contents)?, px);
+        let s = Slice::axis(axis, at, &region(&m, &r, Scope::Contents, open)?, px);
         let t = Instant::now();
         let tr = m.slice(&s, Depth::from(level)).map_err(err)?;
         let ids = s.pixels(&tr);
-        eprintln!(
-            "sliced {}×{} in {:.0} ms",
-            s.nx,
-            s.ny,
-            1e3 * t.elapsed().as_secs_f64()
+        let elapsed_ms = 1e3 * t.elapsed().as_secs_f64();
+        open.log(
+            "slice",
+            &format!("sliced {}×{} in {:.0} ms", s.nx, s.ny, elapsed_ms),
         );
         let paint = Paint::new(&m, &looks, colour.into())
             .with_field(field.as_ref())
@@ -112,7 +115,18 @@ impl SliceArgs {
             }
             std::fs::write(&f, out).map_err(|e| format!("{}: {e}", f.display()))?;
         }
-        eprintln!("wrote {}", output.display());
+        open.log("write", &format!("wrote {}", output.display()));
+        if format == OutFormat::Json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "output": output.display().to_string(),
+                    "width": s.nx,
+                    "height": h,
+                    "elapsed_ms": elapsed_ms,
+                })
+            );
+        }
         Ok(0)
     }
 }

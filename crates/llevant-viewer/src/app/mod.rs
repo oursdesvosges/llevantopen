@@ -118,6 +118,7 @@ pub struct ViewerApp {
     parents: Vec<Document>,
     tools: Toolbox,
     theme: egui::ThemePreference,
+    theme_preset: theme::ThemePreset,
     /// The keys window is open.
     show_keys: bool,
     /// The workspace shown, how each is laid out, the view maximised.
@@ -156,9 +157,6 @@ impl ViewerApp {
             WINDOW_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         theme::apply(&cc.egui_ctx);
-        // Dark by default; light and the system's are a click away (the
-        // theme button, top right).
-        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         let gpu = Arc::new(Gpu::from_parts(
             rs.device.clone(),
             rs.queue.clone(),
@@ -194,6 +192,7 @@ impl ViewerApp {
             parents: Vec::new(),
             tools: Toolbox::standard(),
             theme: egui::ThemePreference::Dark,
+            theme_preset: theme::ThemePreset::Midnight,
             show_keys: false,
             frame: frame::Frame::default(),
             panels: frame::Panels::default(),
@@ -224,8 +223,10 @@ impl ViewerApp {
     /// Remember recent files, the theme and the workspaces' layout in `s`
     /// (saved on changes and on exit); applies the theme and layout now.
     pub fn use_settings(&mut self, s: Settings, ctx: &egui::Context) {
-        self.theme = s.theme();
-        ctx.set_theme(self.theme);
+        let preset = s.theme_preset();
+        self.theme_preset = preset;
+        self.theme = preset.preference();
+        theme::apply_preset(ctx, preset);
         if let Some(f) = &s.frame {
             self.frame = f.clone().normalized();
             self.last_workspace = self.frame.workspace;
@@ -589,25 +590,19 @@ impl eframe::App for ViewerApp {
         self.palette.ui(ui.ctx(), self.doc.as_ref(), &mut out);
 
         spans.mark("windows");
-        let theme_before = self.theme;
+        let preset = self.theme_preset;
         egui::Panel::top("menu").show(ui, |ui| {
             let recent = self.settings.as_ref().map_or(&[][..], |s| &s.recent[..]);
             let doc = self.doc.as_ref();
-            let (layout, theme, keys) = (&self.frame, &mut self.theme, &mut self.show_keys);
-            menu::ui(ui, doc, layout, recent, &mut out, |ui, out| {
+            let (layout, keys) = (&self.frame, &mut self.show_keys);
+            menu::ui(ui, doc, layout, preset, recent, &mut out, |ui, out| {
                 if doc.is_some() {
                     ui.separator();
                     frame::workspace_tabs(ui, layout, out);
                 }
-                toolbar::bar_right(ui, doc, theme, keys, out);
+                toolbar::bar_right(ui, doc, preset, keys, out);
             });
         });
-        if self.theme != theme_before {
-            if let Some(s) = &mut self.settings {
-                s.set_theme(self.theme);
-                s.save();
-            }
-        }
         if !self.edits.is_empty() {
             self.edits_banner(ui, &mut out);
         }

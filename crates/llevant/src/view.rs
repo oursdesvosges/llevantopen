@@ -619,15 +619,27 @@ impl Model {
         if !b.is_finite() || n == 0 {
             return Aabb::EMPTY;
         }
+        // Cell boxes carry `ABS_PAD` (`1e-7`) from `Aabb::widen` for acceleration
+        // lookups. Strip that synthetic margin on the final outer clamp so tight
+        // axis-aligned problem boxes do not leak a 1e-7 graveyard sliver.
+        let mut tight = b;
+        for i in 0..3 {
+            let d_lo = 1e-7 + 1e-12 * tight.lo[i].abs();
+            let d_hi = 1e-7 + 1e-12 * tight.hi[i].abs();
+            if tight.hi[i] - tight.lo[i] > d_lo + d_hi {
+                tight.lo[i] += d_lo;
+                tight.hi[i] -= d_hi;
+            }
+        }
         // A second pass over the first result, with finer spacing.
-        let first = self.extent_in(scope, &b, n);
+        let first = self.extent_in(scope, &b, n, &tight);
         if first.is_empty() {
             return first;
         }
-        self.extent_in(scope, &first, n)
+        self.extent_in(scope, &first, n, &tight)
     }
 
-    fn extent_in(&self, scope: Scope, b: &Aabb, n: usize) -> Aabb {
+    fn extent_in(&self, scope: Scope, b: &Aabb, n: usize, clamp: &Aabb) -> Aabb {
         let mut lines = Vec::with_capacity(3 * n * n);
         let mut pad = 0.0f64;
         for d in 0..3 {
@@ -686,8 +698,8 @@ impl Model {
             return out;
         }
         Aabb {
-            lo: [0, 1, 2].map(|i| (out.lo[i] - pad).max(b.lo[i])),
-            hi: [0, 1, 2].map(|i| (out.hi[i] + pad).min(b.hi[i])),
+            lo: [0, 1, 2].map(|i| (out.lo[i] - pad).max(clamp.lo[i]).min(out.lo[i])),
+            hi: [0, 1, 2].map(|i| (out.hi[i] + pad).min(clamp.hi[i]).max(out.hi[i])),
         }
     }
 

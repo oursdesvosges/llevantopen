@@ -42,7 +42,7 @@ def test_tripoli4_and_dragon5_load_and_check_cleanly():
     assert d5_split.check(0.25) == []
 
     omc_dist = llevant.load(DOCS_EXAMPLES / "openmc" / "distributed_pin_plots.xml")
-    assert omc_dist.diagnostics == []
+    assert any("distributed materials" in d.message for d in omc_dist.diagnostics)
     assert len(llevant.openmc_plots(DOCS_EXAMPLES / "openmc" / "distributed_pin_plots.xml")) == 2
     assert omc_dist.check(0.25) == []
 
@@ -131,6 +131,8 @@ def test_dedicated_tripoli_and_dragon_wrappers(tmp_path: Path):
     assert t4_out.is_file() and "imp:n=1" in t4_mcnp
     m_t4 = llevant.from_tripoli(t4_path)
     assert m_t4.locate(0.0, 0.0, 0.0).material == 1
+    assert m_t4.path == t4_path
+    m_t4.reload()
     with pytest.raises(ValueError):
         llevant.tripoli_to_mcnp("invalid not a tripoli deck")
 
@@ -141,6 +143,8 @@ def test_dedicated_tripoli_and_dragon_wrappers(tmp_path: Path):
     m_d5 = llevant.from_dragon(d5_path)
     assert m_d5.locate(0.63, 0.63, 0.0).material == 1
     assert m_d5.locate(1.89, 1.89, 0.0).material == 2
+    assert m_d5.path == d5_path
+    m_d5.reload()
     with pytest.raises(ValueError, match="MIX"):
         llevant.dragon_to_mcnp("PIN := GEO: :: CARCEL 1 MESHX -0.5 0.5 MESHY -0.5 0.5 RADIUS 0.0 0.4 MIX 1 2 99 ;")
 

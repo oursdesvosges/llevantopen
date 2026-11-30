@@ -12,6 +12,12 @@ pub(crate) static WINDOW_LOST: std::sync::atomic::AtomicBool =
 pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     use egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    // Avoid probing the GL/EGL backend unless explicitly requested via
+    // WGPU_BACKEND: EGL enumeration on WSLg/Mesa can segfault before
+    // native_adapter_selector even runs, and GLES lacks our compute needs.
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        setup.instance_descriptor.backends = wgpu::Backends::PRIMARY;
+    }
     setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
         label: Some("llevant viewer"),
         required_limits: adapter.limits(),

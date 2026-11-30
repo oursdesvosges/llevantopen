@@ -126,13 +126,13 @@ impl Store {
         progress.set_stage("reading");
         let read_input = || {
             let t = Instant::now();
-            let bytes = llevant::read_input_bytes(path)?;
+            let (bytes, warnings) = llevant::read_input_with_warnings(path)?;
             if progress.cancelled() {
                 return Err(Error::Cancelled);
             }
-            Ok((bytes, t.elapsed().as_secs_f64()))
+            Ok((bytes, warnings, t.elapsed().as_secs_f64()))
         };
-        let (mut bytes, mut read) = read_input()?;
+        let (mut bytes, mut warnings, mut read) = read_input()?;
         let mut entry = self.dir.as_ref().map(|d| d.join(key(&bytes, opts)));
         if let Some(e) = &entry {
             progress.set_stage("cache");
@@ -140,6 +140,7 @@ impl Store {
             // model): read again if the entry turns out to be missing.
             drop(bytes);
             if let Some(mut m) = read_entry(e) {
+                m.push_input_warnings(warnings);
                 m.timings_mut().insert(0, ("read", read));
                 self.remember(path, e);
                 return Ok(Staged {
@@ -150,7 +151,7 @@ impl Store {
                 });
             }
             progress.set_stage("reading");
-            (bytes, read) = read_input()?;
+            (bytes, warnings, read) = read_input()?;
             // The file may have changed since: keyed by what is compiled.
             entry = self.dir.as_ref().map(|d| d.join(key(&bytes, opts)));
         }
@@ -169,6 +170,7 @@ impl Store {
             }
             (None, None) => (Model::compile_staged(&bytes, opts, Some(progress))?, None),
         };
+        m.push_input_warnings(warnings);
         // The input is not needed any more: not kept while the octrees are
         // built and the model is written (378 MB for the reference model).
         drop(bytes);

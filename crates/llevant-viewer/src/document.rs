@@ -1207,6 +1207,7 @@ impl Document {
             | Command::FoldLeft
             | Command::FoldRight
             | Command::ShowKeys
+            | Command::Theme(_)
             | Command::CopyCli
             | Command::OpenFile(_)
             | Command::OpenDialog
@@ -1231,11 +1232,23 @@ impl Document {
             | Command::Palette => {}
             Command::LoadField(source) => self.load_field(source, true),
             Command::Export3d => {
-                let r = crate::export::save_3d(self);
+                let r = if let Some(path) =
+                    crate::export::pick_export_path(self, ".3d.png", "Export the 3D view")
+                {
+                    crate::export::save_3d_to(self, &path)
+                } else {
+                    return;
+                };
                 self.messages.result(r)
             }
             Command::ExportSlice => {
-                let r = crate::export::save_slice(self);
+                let r = if let Some(path) =
+                    crate::export::pick_export_path(self, ".slice.png", "Export the slice")
+                {
+                    crate::export::save_slice_to(self, &path)
+                } else {
+                    return;
+                };
                 self.messages.result(r)
             }
         }

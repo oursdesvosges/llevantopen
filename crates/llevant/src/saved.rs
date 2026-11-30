@@ -30,7 +30,7 @@ const MAGIC: &[u8; 8] = b"llevant\0";
 
 /// Version of the layout [`Model::save`] writes (the header and the
 /// sections; what is inside them is tied to [`ENGINE_HASH`]).
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// Digest of this build of the engine: its source, version and dependency
 /// versions (`build.rs`). Saved models carry it, and a model saved by a

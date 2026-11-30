@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+readme = false
 
 [lib]
 name = "llevant_tripoli"

@@ -17,6 +17,16 @@ fn main() {
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     let mut files = Vec::new();
     collect(Path::new("src"), &mut files);
+    for dir in [
+        "../llevant-openmc/src",
+        "../llevant-tripoli/src",
+        "../llevant-dragon/src",
+    ] {
+        if Path::new(dir).is_dir() {
+            println!("cargo:rerun-if-changed={dir}");
+            collect(Path::new(dir), &mut files);
+        }
+    }
     files.sort();
     let mut h = blake3::Hasher::new();
     h.update(env!("CARGO_PKG_VERSION").as_bytes());

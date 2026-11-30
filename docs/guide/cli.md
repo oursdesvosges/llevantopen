@@ -123,8 +123,9 @@ roughness, metalness and clarity.
 Realistic colours are lit physically; the other colourings stay flat. Lighting is
 GGX specular and Lambert diffuse, with a key and a fill light that follow the camera
 and a sky-to-ground environment. Water is half clear. Shading uses only each pixel's
-hit, so it costs nothing next to tracing. There are no secondary rays; in the viewer,
-screen-space ambient occlusion and outlines give the depth cues.
+hit, so it costs nothing next to tracing. There are no secondary rays; both CPU
+and GPU renders apply screen-space ambient occlusion and 3D outlines by default
+(`--no-ao` / `--no-outline` disable them).
 
 The heuristic will be wrong somewhere. Give looks by material number, in a file
 (`--materials looks.txt`, one per line) or one at a time (`--look`):
@@ -177,9 +178,10 @@ were only renumbered.
 ## Scripting and agents
 
 `info`, `bbox`, `locate`, `trace`, `materials`, `volume` and `check` take
-`--format text|csv|json`; `fingerprint` writes JSON, and `fingerprint --diff` text or,
-with `--format json`, JSON. Data
-goes to stdout; progress, timings and warnings go to stderr, so `2>/dev/null` leaves
+`--format text|csv|json`; `slice`, `render`, `convert` and `plots` take `--format text|json`;
+`fingerprint` writes JSON, and `fingerprint --diff` text or, with `--format json`, JSON.
+Data goes to stdout; progress, timings and warnings go to stderr (use `--quiet` to
+silence them or `--log-format json` for structured JSON lines), so `2>/dev/null` leaves
 only the data.
 
 **Exit status.**
@@ -188,7 +190,7 @@ only the data.
 |---|---|
 | 0 | Done |
 | 1 | Done, and the answer is "no": `check` found gaps or overlaps, `volume --rel-sigma` left groups not converged or not found, `bbox` found the cells nowhere, `fingerprint --diff` found the models differ |
-| 2 | An error: bad arguments, an unreadable file, an unknown cell. The message is on stderr; with JSON output it is also on stdout, as `{"error": "..."}` (except for errors in the arguments themselves, found before the output is known) |
+| 2 | An error: bad arguments, an unreadable file, an unknown cell. The message is on stderr; with `--format json` it is also on stdout, as `{"error": "..."}` (including argument parse errors) |
 
 **JSON.** Every JSON output describes a label, a surface and a box in the same way
 (the same fields as Python's `Label` and `Surface`). Cells, materials, universes and

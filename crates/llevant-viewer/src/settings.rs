@@ -79,28 +79,33 @@ impl Settings {
     }
 
     pub fn theme(&self) -> egui::ThemePreference {
-        match self.theme.as_deref() {
-            Some("light") => egui::ThemePreference::Light,
-            Some("system") => egui::ThemePreference::System,
-            _ => egui::ThemePreference::Dark,
-        }
+        self.theme_preset().preference()
     }
 
     pub fn set_theme(&mut self, t: egui::ThemePreference) {
-        self.theme = Some(
-            match t {
-                egui::ThemePreference::Dark => "dark",
-                egui::ThemePreference::Light => "light",
-                egui::ThemePreference::System => "system",
-            }
-            .into(),
-        );
+        self.set_theme_preset(match t {
+            egui::ThemePreference::Dark => crate::theme::ThemePreset::Midnight,
+            egui::ThemePreference::Light => crate::theme::ThemePreset::Daylight,
+            egui::ThemePreference::System => crate::theme::ThemePreset::System,
+        });
+    }
+
+    pub fn theme_preset(&self) -> crate::theme::ThemePreset {
+        self.theme.as_deref().map_or(
+            crate::theme::ThemePreset::Midnight,
+            crate::theme::ThemePreset::parse,
+        )
+    }
+
+    pub fn set_theme_preset(&mut self, preset: crate::theme::ThemePreset) {
+        self.theme = Some(preset.id().into());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemePreset;
 
     #[test]
     fn recent_files_most_recent_first_without_repeats() {
@@ -118,5 +123,17 @@ mod tests {
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.theme(), egui::ThemePreference::Light);
         assert_eq!(back.recent, s.recent);
+        for preset in [
+            ThemePreset::Nordic,
+            ThemePreset::WarmGraphite,
+            ThemePreset::HighContrast,
+            ThemePreset::Daylight,
+            ThemePreset::System,
+        ] {
+            s.set_theme_preset(preset);
+            let round: Settings =
+                serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(round.theme_preset(), preset);
+        }
     }
 }

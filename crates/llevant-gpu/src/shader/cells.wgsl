@@ -81,7 +81,7 @@ fn eval_prog(start: u32, nbase: u32, p: vec3<f32>, use_boxes: bool) -> bool {
             break;
         }
         if sp == 0u {
-            return v;
+            break;
         }
     }
     return v;

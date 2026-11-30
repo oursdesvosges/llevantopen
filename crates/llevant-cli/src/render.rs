@@ -13,7 +13,7 @@ use llevant_scene::bounds;
 use llevant_scene::hiding::Hiding;
 use llevant_scene::query::Query;
 
-use crate::args::{Colour, LookArgs, Open, Problems};
+use crate::args::{Colour, LookArgs, Open, OutFormat, Problems};
 use crate::common::{box_arg, err, fmt_point, framing, index, load, numbers, region, rule, vec3};
 use crate::field::{with_bar, FieldArgs};
 
@@ -22,7 +22,7 @@ const DEFAULT_FROM: [f64; 3] = [-0.6, -0.7, 0.4];
 
 #[derive(clap::Args)]
 pub(crate) struct RenderArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     /// Eye position x,y,z (with --target; default: fit the region).
     #[arg(
@@ -115,6 +115,12 @@ pub(crate) struct RenderArgs {
     /// Render on the GPU (approximate at edges).
     #[arg(long)]
     gpu: bool,
+    /// Disable screen-space ambient occlusion darkening in crevices.
+    #[arg(long)]
+    no_ao: bool,
+    /// Disable dark 3D outlines on cell, depth, and crease edges.
+    #[arg(long)]
+    no_outline: bool,
     /// Show void cells too (hidden by default).
     #[arg(help_heading = "Hiding", long)]
     show_void: bool,
@@ -128,6 +134,9 @@ pub(crate) struct RenderArgs {
     /// The PNG image to write.
     #[arg(short, long)]
     output: PathBuf,
+    /// Output format: text (default) or JSON summary.
+    #[arg(long, value_enum, default_value = "text")]
+    pub(crate) format: OutFormat,
 }
 
 impl RenderArgs {
@@ -156,11 +165,14 @@ impl RenderArgs {
             hide_universe,
             hide_material,
             gpu,
+            no_ao,
+            no_outline,
             show_void,
             colour,
             looks,
             fields,
             output,
+            format,
         } = self;
         let m = load(&model, open)?;
         let looks = looks.looks(&m)?;
@@ -191,8 +203,8 @@ impl RenderArgs {
             .transpose()?;
         // With --isolate, the view is framed on the cells isolated.
         let b = match (&isolate, &x, &r, &eye) {
-            (Some(q), Some(x), None, None) => framing(&m, x, q)?,
-            _ => region(&m, &r, Scope::Contents)?,
+            (Some(q), Some(x), None, None) => framing(&m, x, q, open)?,
+            _ => region(&m, &r, Scope::Contents, open)?,
         };
         let hiding = Hiding {
             void: !show_void,
@@ -243,14 +255,16 @@ impl RenderArgs {
                         let f = bounds::view_from(&m, &vis, &b, DEFAULT_FROM).map_err(err)?;
                         let n = DEFAULT_FROM.iter().map(|x| x * x).sum::<f64>().sqrt();
                         if (0..3).any(|k| (f[k] - DEFAULT_FROM[k] / n).abs() > 1e-9) {
-                            eprintln!(
-                                "from {:.2},{:.2},{:.2}: the cells isolated show more than \
-                                 from {:?} (chosen in {:.2} s; --from to change)",
-                                f[0],
-                                f[1],
-                                f[2],
-                                DEFAULT_FROM,
-                                t.elapsed().as_secs_f64()
+                            open.log(
+                                "camera",
+                                &format!(
+                                    "from {:.2},{:.2},{:.2}: the cells isolated show more than from {:?} (chosen in {:.2} s; --from to change)",
+                                    f[0],
+                                    f[1],
+                                    f[2],
+                                    DEFAULT_FROM,
+                                    t.elapsed().as_secs_f64()
+                                ),
                             );
                         }
                         f
@@ -296,82 +310,161 @@ impl RenderArgs {
         }
         cam.ortho = ortho;
         if gpu {
-            let rgb = render_gpu(&paint, &cam, &vis)?;
-            let (rgb, h) = with_bar(rgb, w, h, field.as_ref(), &fields);
-            write_png(&output, w, h, &rgb)?;
-            eprintln!("wrote {}", output.display());
+            let t_gpu = Instant::now();
+            let rgb = render_gpu(&paint, &cam, &vis, !no_ao, !no_outline, open)?;
+            let (rgb, h_out) = with_bar(rgb, w, h, field.as_ref(), &fields);
+            write_png(&output, w, h_out, &rgb)?;
+            open.log("write", &format!("wrote {}", output.display()));
+            if format == OutFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "output": output.display().to_string(),
+                        "width": w,
+                        "height": h_out,
+                        "gpu": true,
+                        "elapsed_ms": 1e3 * t_gpu.elapsed().as_secs_f64(),
+                    })
+                );
+            }
             return Ok(0);
         }
         let t = Instant::now();
         let hits = m.render(&cam, &vis).map_err(err)?;
+        let elapsed_ms = 1e3 * t.elapsed().as_secs_f64();
         let hit = hits.ids.iter().filter(|&&i| i != NO_HIT).count() as f64 / (w * h) as f64;
-        eprintln!(
-            "rendered {w}×{h} in {:.2} s ({:.0}% of rays hit)",
-            t.elapsed().as_secs_f64(),
-            100.0 * hit
+        open.log(
+            "render",
+            &format!(
+                "rendered {w}×{h} in {:.2} s ({:.0}% of rays hit)",
+                elapsed_ms / 1e3,
+                100.0 * hit
+            ),
         );
         if hit < 0.01 {
-            eprintln!(
-                "only {:.2}% of rays hit: the view frames {} .. {} (give --region, \
-                 --isolate or --eye and --target)",
-                100.0 * hit,
-                fmt_point(b.lo),
-                fmt_point(b.hi)
+            open.log(
+                "render",
+                &format!(
+                    "only {:.2}% of rays hit: the view frames {} .. {} (give --region, --isolate or --eye and --target)",
+                    100.0 * hit,
+                    fmt_point(b.lo),
+                    fmt_point(b.hi)
+                ),
             );
         }
         let probes = Probe::from_hits(&m, &hits);
         let marked = |f: shading::Found| probes.iter().filter(|p| p.what == f).count();
         let (gaps, bad) = (marked(shading::Found::Gap), marked(shading::Found::Problem));
         if gaps + bad > 0 {
-            eprintln!(
-                "{gaps} px of gaps (grey checker), {bad} px of overlaps or other problems \
-                 (magenta stripes){}; `llevant check --region {}` lists them",
-                match (hiding.isolate.is_some(), problems) {
-                    (true, Problems::Selection) =>
-                        " of the cells isolated (--problems all: every one)",
-                    _ => "",
-                },
-                box_arg(&b)
+            open.log(
+                "render",
+                &format!(
+                    "{gaps} px of gaps (grey checker), {bad} px of overlaps or other problems (magenta stripes){}; `llevant check --region {}` lists them",
+                    match (hiding.isolate.is_some(), problems) {
+                        (true, Problems::Selection) =>
+                            " of the cells isolated (--problems all: every one)",
+                        _ => "",
+                    },
+                    box_arg(&b)
+                ),
             );
         }
         let mut rgb = shading::render_image(&paint, &probes, &cam).map_err(err)?;
+        finish_post(&mut rgb, &probes, &cam, !no_ao, !no_outline)?;
         ghost::overlay(&paint, &hits.ghosts, &cam, &mut rgb);
-        let (rgb, h) = with_bar(rgb, w, h, field.as_ref(), &fields);
-        write_png(&output, w, h, &rgb)?;
-        eprintln!("wrote {}", output.display());
+        let (rgb, h_out) = with_bar(rgb, w, h, field.as_ref(), &fields);
+        write_png(&output, w, h_out, &rgb)?;
+        open.log("write", &format!("wrote {}", output.display()));
+        if format == OutFormat::Json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "output": output.display().to_string(),
+                    "width": w,
+                    "height": h_out,
+                    "gpu": false,
+                    "hit_fraction": hit,
+                    "gaps_px": gaps,
+                    "problems_px": bad,
+                    "elapsed_ms": elapsed_ms,
+                })
+            );
+        }
         Ok(0)
     }
 }
 
+fn finish_post(
+    rgb: &mut [u8],
+    probes: &[Probe],
+    cam: &Camera,
+    ao: bool,
+    outline: bool,
+) -> Result<(), String> {
+    if outline {
+        shading::apply_outlines(rgb, probes, cam, &shading::Outline3d::default()).map_err(err)?;
+    }
+    if ao {
+        shading::apply_ssao(rgb, probes, cam, &shading::AmbientOcclusion::default())
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "gpu")]
-fn render_gpu(paint: &Paint, cam: &Camera, vis: &Visibility) -> Result<Vec<u8>, String> {
+fn render_gpu(
+    paint: &Paint,
+    cam: &Camera,
+    vis: &Visibility,
+    ao: bool,
+    outline: bool,
+    open: &Open,
+) -> Result<Vec<u8>, String> {
     let m = paint.model;
     let gpu = llevant_gpu::Gpu::new().map_err(err)?;
-    eprintln!(
-        "GPU: {} ({:?}, {:?})",
-        gpu.info.name, gpu.info.device_type, gpu.info.backend
+    open.log(
+        "gpu",
+        &format!(
+            "GPU: {} ({:?}, {:?})",
+            gpu.info.name, gpu.info.device_type, gpu.info.backend
+        ),
     );
     let t = Instant::now();
     let gm = llevant_gpu::GpuModel::upload(&gpu, m).map_err(err)?;
     gm.set_visibility(&gpu, m, vis).map_err(err)?;
-    eprintln!(
-        "exported and uploaded {} MB in {:.2} s",
-        gm.bytes >> 20,
-        t.elapsed().as_secs_f64()
+    open.log(
+        "gpu",
+        &format!(
+            "exported and uploaded {} MB in {:.2} s",
+            gm.bytes >> 20,
+            t.elapsed().as_secs_f64()
+        ),
     );
     let t = Instant::now();
     let f = gm.render(&gpu, cam).map_err(err)?;
-    eprintln!(
-        "rendered on the GPU in {:.3} s (kernel {:.1} ms)",
-        t.elapsed().as_secs_f64(),
-        1e3 * f.gpu_seconds
+    open.log(
+        "gpu",
+        &format!(
+            "rendered on the GPU in {:.3} s (kernel {:.1} ms)",
+            t.elapsed().as_secs_f64(),
+            1e3 * f.gpu_seconds
+        ),
     );
-    let mut rgb = shading::render_image(paint, &f.probes(), cam).map_err(err)?;
+    let probes = f.probes();
+    let mut rgb = shading::render_image(paint, &probes, cam).map_err(err)?;
+    finish_post(&mut rgb, &probes, cam, ao, outline)?;
     ghost::overlay(paint, &f.ghosts, cam, &mut rgb);
     Ok(rgb)
 }
 
 #[cfg(not(feature = "gpu"))]
-fn render_gpu(_: &Paint, _: &Camera, _: &Visibility) -> Result<Vec<u8>, String> {
+fn render_gpu(
+    _: &Paint,
+    _: &Camera,
+    _: &Visibility,
+    _: bool,
+    _: bool,
+    _: &Open,
+) -> Result<Vec<u8>, String> {
     Err("this build has no GPU support (feature `gpu`)".into())
 }

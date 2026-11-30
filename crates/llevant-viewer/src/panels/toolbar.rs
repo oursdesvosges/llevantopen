@@ -5,12 +5,11 @@
 //! window). Cuts and meshes need no tool: their handles work whatever the
 //! tool ([`crate::tools`]).
 
-use egui::ThemePreference;
-
 use crate::command::{Command, Edit};
 use crate::document::Document;
 use crate::icons;
 use crate::state::{colouring_name, Colouring};
+use crate::theme::ThemePreset;
 use crate::tools::Toolbox;
 
 /// The label of a tool's button.
@@ -160,30 +159,50 @@ pub fn tool_row(
 pub fn bar_right(
     ui: &mut egui::Ui,
     doc: Option<&Document>,
-    theme: &mut ThemePreference,
+    preset: ThemePreset,
     show_keys: &mut bool,
     out: &mut Vec<Command>,
 ) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.toggle_value(show_keys, icons::KEYS)
             .on_hover_text("Keys and mouse (F1)");
-        // One button, turning dark → light → as the system → dark.
-        let (icon, name) = theme_look(*theme);
-        let next = match *theme {
-            ThemePreference::Dark => ThemePreference::Light,
-            ThemePreference::Light => ThemePreference::System,
-            ThemePreference::System => ThemePreference::Dark,
+        // Quick toggle: dark preset -> Daylight -> System -> Midnight.
+        let (icon, name) = theme_look(preset);
+        let next = match preset {
+            ThemePreset::Daylight => ThemePreset::System,
+            ThemePreset::System => ThemePreset::Midnight,
+            _ => ThemePreset::Daylight,
         };
+        let short_name = match preset {
+            ThemePreset::Midnight => "Midnight",
+            ThemePreset::Daylight => "Daylight",
+            ThemePreset::Nordic => "Nordic",
+            ThemePreset::WarmGraphite => "Graphite",
+            ThemePreset::HighContrast => "Contrast",
+            ThemePreset::System => "System",
+        };
+        ui.menu_button(short_name, |ui| {
+            for p in ThemePreset::ALL {
+                ui.horizontal(|ui| {
+                    crate::theme::swatch(ui, p.preview_palette());
+                    if ui.selectable_label(preset == p, p.name()).clicked() {
+                        out.push(Command::Theme(p));
+                        ui.close();
+                    }
+                });
+            }
+        })
+        .response
+        .on_hover_text("Select viewer colour theme");
         if ui
             .button(icon)
             .on_hover_text(format!(
-                "Theme: {name} (click: {})",
-                theme_look(next).1.to_lowercase()
+                "Theme: {name} (click: {}; all themes in View -> Theme)",
+                next.name()
             ))
             .clicked()
         {
-            *theme = next;
-            ui.ctx().set_theme(next);
+            out.push(Command::Theme(next));
         }
         ui.separator();
         let redo = doc.and_then(|d| d.history.next_redo());
@@ -229,13 +248,14 @@ pub fn bar_right(
     });
 }
 
-/// The icon and name of a theme.
-fn theme_look(t: ThemePreference) -> (&'static str, &'static str) {
-    match t {
-        ThemePreference::Dark => (icons::DARK, "Dark"),
-        ThemePreference::Light => (icons::LIGHT, "Light"),
-        ThemePreference::System => (icons::SYSTEM, "As the system"),
-    }
+/// The icon and name of a theme preset.
+fn theme_look(p: ThemePreset) -> (&'static str, &'static str) {
+    let icon = match p {
+        ThemePreset::Daylight => icons::LIGHT,
+        ThemePreset::System => icons::SYSTEM,
+        _ => icons::DARK,
+    };
+    (icon, p.name())
 }
 
 /// Keyboard shortcuts of the bars: undo, redo, Esc for the first tool (and

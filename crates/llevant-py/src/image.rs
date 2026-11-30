@@ -1,10 +1,14 @@
 //! Slice and render images: RGB pixels, the label under each pixel, PNG
 //! output (shown inline by Jupyter).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use llevant::{Camera, Slice, Status, Visibility, NO_HIT};
+use llevant::{Camera, Slice, Status, Step, NO_HIT};
 use llevant_render::colours::{self, ColourBy};
+use llevant_render::field::Overlay;
+use llevant_render::legend;
+use llevant_render::scale::Scale;
 use llevant_scene::materials::Looks;
 use numpy::{IntoPyArray, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
@@ -12,21 +16,14 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyBytes;
 
 use crate::batch::LabelTable;
-use crate::convert::{err, invalid, xyz, Xyz};
+use crate::convert::{invalid, xyz, Xyz};
 use crate::results::Label;
 
 enum Source {
     Slice(Slice),
-    /// CPU render: `t` of each pixel's hit (inf for none).
+    /// 3D render: `t` of each pixel's hit (inf for none).
     Render {
         camera: Camera,
-        t: Vec<f64>,
-    },
-    /// GPU render: the labels are not kept, so [`Image::at`] casts the ray
-    /// again on the CPU.
-    Gpu {
-        camera: Camera,
-        vis: Visibility,
         t: Vec<f64>,
     },
 }
@@ -37,7 +34,6 @@ enum Source {
 /// the top).
 #[pyclass(frozen, module = "llevant")]
 pub struct Image {
-    model: Arc<llevant::Model>,
     width: usize,
     height: usize,
     rgb: Vec<u8>,
@@ -47,6 +43,142 @@ pub struct Image {
     labels: Option<(LabelTable, Vec<u32>)>,
     source: Source,
     png: PyOnceLock<Py<PyBytes>>,
+}
+
+/// Append a horizontal colourbar strip below `rgb` (`w × h`) when `show_legend` is
+/// set and a `field` or `ColourBy::Density` is active; returns `(rgb, total_height)`.
+pub fn append_legend(
+    mut rgb: Vec<u8>,
+    w: usize,
+    h: usize,
+    by: ColourBy,
+    field: Option<&Overlay>,
+    show_legend: bool,
+) -> (Vec<u8>, usize) {
+    if !show_legend {
+        return (rgb, h);
+    }
+    if let Some(f) = field {
+        let title = f.field.title();
+        let look = &f.look;
+        let spec = legend::Spec {
+            scale: &look.scale,
+            title: &title,
+            style: legend::TickStyle::default(),
+            vertical: false,
+            length: 0.0,
+            thickness: 12.0,
+            text: 0.0,
+            corner: legend::Corner::TopLeft,
+            below: look.below,
+            above: look.above,
+        };
+        let (bar, bh) = legend::strip(&spec, w);
+        rgb.extend(bar);
+        return (rgb, h + bh);
+    }
+    if by == ColourBy::Density {
+        let spec = legend::Spec {
+            scale: &Scale::DENSITY,
+            title: "density [g/cm³]",
+            style: legend::TickStyle::default(),
+            vertical: false,
+            length: 0.0,
+            thickness: 12.0,
+            text: 0.0,
+            corner: legend::Corner::TopLeft,
+            below: None,
+            above: None,
+        };
+        let (bar, bh) = legend::strip(&spec, w);
+        rgb.extend(bar);
+        return (rgb, h + bh);
+    }
+    (rgb, h)
+}
+
+fn pad_legend_rows(
+    width: usize,
+    base_h: usize,
+    total_h: usize,
+    cells: &mut Vec<i64>,
+    ids: &mut Vec<u32>,
+    t: &mut Vec<f64>,
+) {
+    let extra = total_h.saturating_sub(base_h) * width;
+    if extra > 0 {
+        cells.resize(cells.len() + extra, -1);
+        ids.resize(ids.len() + extra, NO_HIT);
+        t.resize(t.len() + extra, f64::INFINITY);
+    }
+}
+
+fn gpu_labels(model: &Arc<llevant::Model>, hits: &[llevant_gpu::Hit]) -> (LabelTable, Vec<u32>) {
+    let mut table: Vec<llevant::Label> = Vec::new();
+    let mut seen: HashMap<(u8, u32, u32, u32), u32> = HashMap::new();
+    let mut ids = Vec::with_capacity(hits.len());
+    let instances = model.instances();
+    for h in hits {
+        let status = match h.status {
+            llevant_gpu::Status::Inside => Status::Inside,
+            llevant_gpu::Status::Gap => Status::Gap,
+            llevant_gpu::Status::Problem => Status::Unsupported,
+            llevant_gpu::Status::TooDeep => Status::TooDeep,
+            llevant_gpu::Status::Miss | llevant_gpu::Status::Steps => {
+                ids.push(NO_HIT);
+                continue;
+            }
+        };
+        let key = (status as u8, h.cell, h.instance, h.top_cell);
+        let id = *seen.entry(key).or_insert_with(|| {
+            let path = match status {
+                Status::Inside => if h.instance != llevant_gpu::NONE {
+                    instances.path(model, h.instance as u64)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    if h.cell != llevant_gpu::NONE {
+                        vec![Step {
+                            cell: h.cell,
+                            lattice: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }),
+                Status::Gap | Status::TooDeep => {
+                    if h.top_cell != llevant_gpu::NONE {
+                        vec![Step {
+                            cell: h.top_cell,
+                            lattice: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => {
+                    if h.cell != llevant_gpu::NONE {
+                        vec![Step {
+                            cell: h.cell,
+                            lattice: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            let next = table.len() as u32;
+            table.push(llevant::Label {
+                status,
+                path,
+                involved: Vec::new(),
+            });
+            next
+        });
+        ids.push(id);
+    }
+    (LabelTable::new(model.clone(), table), ids)
 }
 
 impl Image {
@@ -60,21 +192,25 @@ impl Image {
         by: ColourBy,
         outline: Option<colours::Outlines>,
         level: Option<usize>,
+        show_legend: bool,
     ) -> Image {
-        let ids = s.pixels(&tr);
+        let mut ids = s.pixels(&tr);
         let paint = colours::Paint::new(&model, looks, by)
             .with_field(field)
             .with_level(level);
         let rgb = colours::slice_rgb(&paint, &s, &tr.labels, &ids, outline);
+        let (rgb, height) = append_legend(rgb, s.nx, s.ny, by, field, show_legend);
         let table = LabelTable::new(model.clone(), tr.labels);
+        let mut cells = table.cell(&ids);
+        let mut unused_t = Vec::new();
+        pad_legend_rows(s.nx, s.ny, height, &mut cells, &mut ids, &mut unused_t);
         Image {
             width: s.nx,
-            height: s.ny,
+            height,
             rgb,
-            cells: table.cell(&ids),
+            cells,
             labels: Some((table, ids)),
             source: Source::Slice(s),
-            model,
             png: PyOnceLock::new(),
         }
     }
@@ -83,31 +219,48 @@ impl Image {
     pub fn render(
         model: Arc<llevant::Model>,
         camera: Camera,
-        h: llevant::Hits,
+        mut h: llevant::Hits,
         rgb: Vec<u8>,
+        by: ColourBy,
+        field: Option<&Overlay>,
+        show_legend: bool,
     ) -> Image {
+        let (rgb, height) = append_legend(rgb, camera.width, camera.height, by, field, show_legend);
         let table = LabelTable::new(model.clone(), h.labels);
+        let mut cells = table.cell(&h.ids);
+        pad_legend_rows(
+            camera.width,
+            camera.height,
+            height,
+            &mut cells,
+            &mut h.ids,
+            &mut h.t,
+        );
         Image {
             width: camera.width,
-            height: camera.height,
+            height,
             rgb,
-            cells: table.cell(&h.ids),
+            cells,
             labels: Some((table, h.ids)),
             source: Source::Render { camera, t: h.t },
-            model,
             png: PyOnceLock::new(),
         }
     }
 
     /// A GPU render: the frame and its image.
+    #[allow(clippy::too_many_arguments)]
     pub fn gpu(
         model: Arc<llevant::Model>,
         camera: Camera,
-        vis: Visibility,
         f: &llevant_gpu::Frame,
         rgb: Vec<u8>,
+        by: ColourBy,
+        field: Option<&Overlay>,
+        show_legend: bool,
     ) -> Image {
-        let cells = f
+        let (rgb, height) = append_legend(rgb, camera.width, camera.height, by, field, show_legend);
+        let (table, mut ids) = gpu_labels(&model, &f.hits);
+        let mut cells: Vec<i64> = f
             .hits
             .iter()
             .map(|h| match h.status {
@@ -115,7 +268,7 @@ impl Image {
                 _ => -1,
             })
             .collect();
-        let t = f
+        let mut t: Vec<f64> = f
             .hits
             .iter()
             .map(|h| {
@@ -126,14 +279,21 @@ impl Image {
                 }
             })
             .collect();
+        pad_legend_rows(
+            camera.width,
+            camera.height,
+            height,
+            &mut cells,
+            &mut ids,
+            &mut t,
+        );
         Image {
             width: camera.width,
-            height: camera.height,
+            height,
             rgb,
             cells,
-            labels: None,
-            source: Source::Gpu { camera, vis, t },
-            model,
+            labels: Some((table, ids)),
+            source: Source::Render { camera, t },
             png: PyOnceLock::new(),
         }
     }
@@ -206,7 +366,7 @@ impl Image {
     }
 
     /// Label id under each pixel, `(height, width)` `uint32` into `labels`
-    /// (`NO_HIT` where a ray hits nothing); None for GPU renders.
+    /// (`NO_HIT` where a ray hits nothing).
     #[getter]
     fn ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyArray2<u32>>>> {
         self.labels
@@ -215,7 +375,7 @@ impl Image {
             .transpose()
     }
 
-    /// The distinct labels in the image (empty for GPU renders).
+    /// The distinct labels in the image.
     #[getter]
     fn labels(&self, py: Python<'_>) -> PyResult<Vec<Py<Label>>> {
         match &self.labels {
@@ -229,24 +389,10 @@ impl Image {
     /// (renders; None if it hits nothing).
     fn at(&self, py: Python<'_>, i: usize, j: usize) -> PyResult<Option<Py<Label>>> {
         let k = self.pixel(i, j)?;
-        if let Some((t, ids)) = &self.labels {
-            return t.label(py, ids[k]);
+        match &self.labels {
+            Some((t, ids)) => t.label(py, ids[k]),
+            None => Ok(None),
         }
-        let Source::Gpu { camera, vis, .. } = &self.source else {
-            unreachable!("CPU images keep their labels")
-        };
-        let Some(ray) = camera.ray(i, j) else {
-            return Ok(None);
-        };
-        let m = &self.model;
-        let h = py.detach(|| m.first_hits(&[ray], vis, None)).map_err(err)?;
-        if h.ids[0] == NO_HIT {
-            return Ok(None);
-        }
-        Ok(Some(Py::new(
-            py,
-            Label::new(m, &h.labels[h.ids[0] as usize]),
-        )?))
     }
 
     /// The point under pixel `(i, j)`: its centre on the plane (slices) or
@@ -254,13 +400,12 @@ impl Image {
     fn point(&self, i: usize, j: usize) -> PyResult<Option<Xyz>> {
         let k = self.pixel(i, j)?;
         Ok(match &self.source {
-            Source::Slice(s) => Some(xyz(s.pixel_centre(i, j))),
-            Source::Render { camera, t } | Source::Gpu { camera, t, .. } => {
-                t[k].is_finite().then(|| {
-                    let d = camera.direction(i, j);
-                    xyz([0, 1, 2].map(|a| camera.eye[a] + t[k] * d[a]))
-                })
-            }
+            Source::Slice(s) => (j < s.ny).then(|| xyz(s.pixel_centre(i, j))),
+            Source::Render { camera, t } => (j < camera.height && t[k].is_finite()).then(|| {
+                let d = camera.direction(i, j);
+                let o = camera.origin(i, j);
+                xyz([0, 1, 2].map(|a| o[a] + t[k] * d[a]))
+            }),
         })
     }
 

@@ -215,6 +215,7 @@ pub fn colour(s: &str) -> PyResult<ColourBy> {
             ("cell", ColourBy::Cell),
             ("material", ColourBy::Material),
             ("universe", ColourBy::Universe),
+            ("density", ColourBy::Density),
             ("realistic", ColourBy::Realistic),
         ],
     )

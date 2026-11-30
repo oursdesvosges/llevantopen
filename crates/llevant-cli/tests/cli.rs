@@ -1203,6 +1203,42 @@ fn convert_translates_tripoli_and_dragon_with_verify() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     assert!(out.contains("lat=1") && out.contains("imp:n=1"), "{out}");
+
+    // OpenMC with <sab> + <temperature> surfaces warnings in JSON and stderr log
+    let warn_xml = tmp("openmc_warn.xml");
+    std::fs::write(
+        &warn_xml,
+        r#"<model>
+  <materials>
+    <material id="1"><density units="g/cm3" value="1.0"/><nuclide name="H1" ao="1.0"/><sab name="c_H_in_H2O"/></material>
+  </materials>
+  <geometry>
+    <surface id="1" type="sphere" coeffs="0 0 0 5" boundary="vacuum"/>
+    <cell id="1" material="1" temperature="293.6" region="-1"/>
+  </geometry>
+</model>"#,
+    )
+    .unwrap();
+    let oj = llevant(&[
+        "convert",
+        warn_xml.to_str().unwrap(),
+        "--verify",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        oj.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oj.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&oj)).unwrap();
+    let w = v["warnings"].as_array().unwrap();
+    assert!(w
+        .iter()
+        .any(|x| x.as_str().unwrap_or("").contains("S(a,b)")));
+    assert!(w
+        .iter()
+        .any(|x| x.as_str().unwrap_or("").contains("temperature")));
 }
 
 #[test]
@@ -1305,4 +1341,91 @@ WARNING: Particle 7 became lost at (-4.0, 0.0, 0.0)
         let bytes = std::fs::read(plot_dir.join(fname.as_str().unwrap())).unwrap();
         assert_eq!(&bytes[..4], b"\x89PNG");
     }
+}
+
+#[test]
+fn quiet_log_format_json_parse_errors_and_summary_json() {
+    let m = models().join("surfaces.i");
+    let m_str = m.to_str().unwrap();
+
+    // --quiet silences stderr progress messages.
+    let o = llevant(&["--quiet", "info", m_str, "--format", "json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.stderr.is_empty(),
+        "expected empty stderr with --quiet, got {:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let _: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+
+    // --log-format json writes structured JSON lines to stderr.
+    let o = llevant(&["--log-format", "json", "info", m_str]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let stderr_text = String::from_utf8(o.stderr).unwrap();
+    let mut saw_log = false;
+    for line in stderr_text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).expect("json log line");
+        assert!(v["stage"].is_string() && v["message"].is_string(), "{v}");
+        saw_log = true;
+    }
+    assert!(saw_log);
+
+    // clap parse failures with `--format json` emit {"error": ...} on stdout.
+    let o = llevant(&["info", m_str, "--format", "json", "--not-a-flag"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err_json: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(err_json["error"].as_str().unwrap().contains("--not-a-flag"));
+
+    // slice, render, convert support --format json.
+    let spng = tmp("quiet_slice.png");
+    let o = llevant(&[
+        "--quiet",
+        "slice",
+        m_str,
+        "--plane",
+        "z=0",
+        "--px",
+        "80",
+        "--format",
+        "json",
+        "-o",
+        spng.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sv: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(sv["width"], 80);
+
+    let rpng = tmp("quiet_render.png");
+    let o = llevant(&[
+        "--quiet",
+        "render",
+        m_str,
+        "--size",
+        "64x64",
+        "--no-ao",
+        "--no-outline",
+        "--format",
+        "json",
+        "-o",
+        rpng.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let rv: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(rv["width"], 64);
+    assert_eq!(rv["height"], 64);
+
+    let t4 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/examples/tripoli4/pwr_pin_cell.t4");
+    let o = llevant(&[
+        "--quiet",
+        "convert",
+        t4.to_str().unwrap(),
+        "--verify",
+        "--format",
+        "json",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let cv: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(cv["verified"], true);
+    assert!(cv["mcnp"].as_str().is_some());
 }

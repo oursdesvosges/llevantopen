@@ -13,7 +13,7 @@ _Region = Union[Sequence[float], tuple[Sequence[float], Sequence[float]]]
 _Points = npt.ArrayLike
 _Numbers = Union[float, npt.ArrayLike]
 _Scope = Literal["contents", "problem"]
-_ColourBy = Literal["cell", "material", "universe", "realistic"]
+_ColourBy = Literal["cell", "material", "universe", "density", "realistic"]
 _GroupBy = Literal["cell", "material", "universe", "label"]
 _StatusName = Literal["inside", "gap", "overlap", "on-surface", "unsupported", "too-deep"]
 
@@ -365,11 +365,11 @@ class Image:
     @property
     def ids(self) -> Optional[npt.NDArray[np.uint32]]:
         """Label id under each pixel, `(height, width)` `uint32` into `labels`
-        (`NO_HIT` where a ray hits nothing); None for GPU renders.
+        (`NO_HIT` where a ray hits nothing).
         """
     @property
     def labels(self) -> list[Label]:
-        """The distinct labels in the image (empty for GPU renders)."""
+        """The distinct labels in the image."""
     def at(self, i: int, j: int) -> Optional[Label]:
         """What is under pixel `(i, j)` (column `i`, row `j` from the top): the
         label at the pixel centre (slices) or the first one the ray hits
@@ -529,17 +529,9 @@ class Field:
         time: str = "total",
         bins: Optional[Dict[str, Union[int, str]]] = None,
         error: bool = False,
+        run_input: Optional[Union[str, PathLike[str]]] = None,
     ) -> Field:
-        """A field from a file: a CSV file (first column `cell`, `material`,
-        `instance` or `path`; second the values, its header the name with
-        the unit in brackets) or an MCNP meshtal file (exact meshes from
-        the model's input, when it has their FMESH cards), D1SUNED cuvmsh
-        (`out=cuv`, as each voxel's flux) or MCTAL file (cell
-        tallies, per cell or per instance, bins as the model's input writes
-        them): `tally` (default the first), `energy` and `time` (`"total"`
-        or an index), `bins` for MCTAL's other dimensions (`{"m": 1}`),
-        `error` for relative errors.
-        """
+        """A field from a file: CSV, MCNP meshtal, D1SUNED cuvmsh, MCTAL, or OpenMC HDF5 statepoint."""
     @property
     def name(self) -> str:
         """What the values are (shown on the legend)."""
@@ -573,6 +565,16 @@ class Field:
         neutral grey, which cells without a value show (`False`, the
         default).
         """
+    def with_ramp(self, ramp: Literal["viridis", "turbo", "inferno", "grey", "gray"]) -> Field:
+        """The same field with another colour ramp."""
+    def with_bands(self, bands: int) -> Field:
+        """The same field quantized into `bands` discrete colour bands (0 or 2..64)."""
+    def with_threshold(self, low: Optional[float] = None, high: Optional[float] = None) -> Field:
+        """The same field drawing only values in `[low, high]`."""
+    def with_out_of_range(
+        self, *, below: Optional[str] = None, above: Optional[str] = None
+    ) -> Field:
+        """The same field highlighting out-of-range values (`#rrggbb`)."""
     def value(
         self, x: Union[float, Sequence[float]], y: Optional[float] = None, z: Optional[float] = None
     ) -> Optional[float]:
@@ -752,18 +754,13 @@ class Model:
         field: Optional[Field] = None,
         level: Optional[int] = None,
         materials: Optional[Mapping[int, str]] = None,
+        legend: bool = False,
     ) -> Image:
         """Image of the plane `x=`, `y=` or `z=` (give one) across `region`
         (default: the measured extent of the contents), `width` pixels wide,
-        coloured by `cell`, `material`, `universe` or `realistic`, with
-        `field` (a `Field` of this model) over the cells. `level`: only
-        cells at that universe level, as MCNP's plotter shows `LEVEL n`
-        (the rest blank). `outline_by`: the lines between cells (`"cell"`),
-        or between the materials (`"material"`, void one of them) or
-        universes (`"universe"`) of the deepest cells.
-
-        `materials`: looks for this image only, `{number: spec}` as for
-        `set_materials`, instead of the model's.
+        coloured by `cell`, `material`, `universe`, `density` or `realistic`, with
+        `field` (a `Field` of this model) over the cells. `legend=True`
+        appends a horizontal colourbar when `field` or `colour="density"` is active.
         """
     def render(
         self,
@@ -774,7 +771,22 @@ class Model:
         fov: float = 30.0,
         size: tuple[int, int] = ...,  # (1000, 1000)
         region: Optional[_Region] = None,
-        clip: Optional[tuple[Sequence[float], Sequence[float]]] = None,
+        clip: Optional[
+            Union[
+                tuple[Sequence[float], Sequence[float]],
+                Sequence[tuple[Sequence[float], Sequence[float]]],
+            ]
+        ] = None,
+        wedge: Optional[
+            Union[
+                tuple[Sequence[float], Sequence[float], float, float],
+                Sequence[tuple[Sequence[float], Sequence[float], float, float]],
+            ]
+        ] = None,
+        cut_box: Optional[_Region] = None,
+        remove_box: Optional[Union[_Region, Sequence[_Region]]] = None,
+        ortho: Optional[float] = None,
+        up: Optional[Sequence[float]] = None,
         hide: Sequence[int] = ...,
         hide_universes: Sequence[int] = ...,
         hide_materials: Sequence[int] = ...,
@@ -787,6 +799,10 @@ class Model:
         hide_rules: Sequence[str] = ...,
         isolate: Optional[str] = None,
         materials: Optional[Mapping[int, str]] = None,
+        outline: bool = True,
+        ao: bool = True,
+        see_through_gaps: bool = False,
+        legend: bool = False,
     ) -> Image:
         """3D view: the first visible cell along each pixel's ray, shaded.
 

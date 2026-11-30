@@ -11,7 +11,7 @@ use crate::json;
 
 #[derive(clap::Args)]
 pub(crate) struct LocateArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     /// Coordinates: x y z [x y z ...].
     #[arg(allow_negative_numbers = true)]
@@ -56,7 +56,7 @@ impl LocateArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct TraceArgs {
-    /// The MCNP input file.
+    /// Input model (MCNP, OpenMC, TRIPOLI-4, or DRAGON5).
     model: PathBuf,
     /// Start point x,y,z.
     #[arg(

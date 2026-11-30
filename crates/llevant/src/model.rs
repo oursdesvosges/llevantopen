@@ -1,13 +1,16 @@
 //! Loading and compiling an MCNP model.
 
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use migjorn::{ReadError, TransformSpec};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bbox::{Aabb, Bounder};
+use crate::builder::{SourceFormat, SurfaceBoundary};
 use crate::bvh::Bvh;
 use crate::classify::Label;
 use crate::error::{Error, Result};
@@ -133,6 +136,8 @@ pub struct Cell {
     pub fill: Option<Fill>,
     /// `IMP:N=0`: outside the problem.
     pub imp_zero: bool,
+    /// Cell temperature in Kelvin (from `TMP` card or translator metadata).
+    pub temperature_k: Option<f64>,
     /// Why the cell cannot be evaluated, if it uses something unsupported.
     pub unsupported: Option<Box<str>>,
 }
@@ -229,6 +234,12 @@ pub struct Model {
     /// `Mn` cards by number: `(zaid, fraction)` as written (a negative
     /// fraction is by weight), and whether the card read cleanly.
     pub(crate) materials: FxHashMap<i64, (Vec<(String, f64)>, bool)>,
+    /// Thermal scattering S(alpha, beta) table names per material (`MTn`).
+    pub(crate) material_sab: FxHashMap<i64, Vec<String>>,
+    /// Surface boundary conditions (`*` reflective, `+` white, negative `TR` periodic).
+    pub(crate) surface_boundaries: FxHashMap<i64, SurfaceBoundary>,
+    /// Originating input format.
+    pub(crate) source_format: SourceFormat,
     pub(crate) tolerance: f64,
     /// The cube of [`Options::world_half_size`]: cell boxes that reach it
     /// are bounded by it, not by their own surfaces.
@@ -274,53 +285,181 @@ pub struct Stats {
     pub pending_units: usize,
 }
 
-/// Translate raw input bytes from OpenMC XML, TRIPOLI-4, or DRAGON5 (`GEO:`)
-/// into canonical MCNP bytes, or borrow raw MCNP bytes untouched with zero allocation.
-pub fn translate_input_bytes(input: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+pub(crate) fn translate_input_with_meta(
+    input: &[u8],
+) -> Result<(Cow<'_, [u8]>, SourceFormat, Vec<String>)> {
     if llevant_openmc::is_openmc_bytes(input) {
-        return llevant_openmc::maybe_translate_bytes(input)
-            .map_err(|e| Error::Invalid(e.to_string()));
+        let (bytes, warnings) = llevant_openmc::maybe_translate_bytes_with_warnings(input)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        return Ok((bytes, SourceFormat::OpenMc, warnings));
     }
     if llevant_tripoli::is_tripoli_bytes(input) {
-        return llevant_tripoli::maybe_translate_bytes(input)
-            .map_err(|e| Error::Invalid(e.to_string()));
+        let (bytes, warnings) = llevant_tripoli::maybe_translate_bytes_with_warnings(input)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        return Ok((bytes, SourceFormat::Tripoli4, warnings));
     }
     if llevant_dragon::is_dragon_bytes(input) {
-        return llevant_dragon::maybe_translate_bytes(input)
-            .map_err(|e| Error::Invalid(e.to_string()));
+        let (bytes, warnings) = llevant_dragon::maybe_translate_bytes_with_warnings(input)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        return Ok((bytes, SourceFormat::Dragon5, warnings));
     }
-    Ok(std::borrow::Cow::Borrowed(input))
+    Ok((Cow::Borrowed(input), SourceFormat::Mcnp, Vec::new()))
 }
 
-/// Read an input file or OpenMC model directory (OpenMC XML, TRIPOLI-4,
-/// DRAGON5 `GEO:`, or MCNP) and return canonical MCNP-compatible bytes.
-pub fn read_input_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+fn parse_read_file_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let head = parts.next()?;
+    if !head.eq_ignore_ascii_case("read") {
+        return None;
+    }
+    let rest = trimmed[head.len()..].trim();
+    let lower = rest.to_ascii_lowercase();
+    let mut bytes_idx = 0usize;
+    let b = lower.as_bytes();
+    while bytes_idx + 4 <= b.len() {
+        let at_boundary = bytes_idx == 0 || b[bytes_idx - 1].is_ascii_whitespace();
+        if at_boundary && &b[bytes_idx..bytes_idx + 4] == b"file" {
+            let mut after = rest[bytes_idx + 4..].trim_start();
+            if let Some(stripped) = after.strip_prefix('=') {
+                after = stripped.trim_start();
+                let path = if let Some(q) = after.strip_prefix('\'') {
+                    q.split('\'').next().unwrap_or("")
+                } else if let Some(q) = after.strip_prefix('"') {
+                    q.split('"').next().unwrap_or("")
+                } else {
+                    after.split_whitespace().next().unwrap_or("")
+                };
+                if !path.is_empty() {
+                    return Some(path.to_owned());
+                }
+            }
+        }
+        bytes_idx += 1;
+    }
+    None
+}
+
+fn expand_mcnp_reads(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    visited: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<Vec<u8>> {
+    if depth > 16 {
+        return Err(Error::Invalid(
+            "MCNP READ include depth exceeded limit (16)".into(),
+        ));
+    }
+    let mut has_read = false;
+    for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Ok(s) = std::str::from_utf8(raw_line) {
+            if parse_read_file_line(s).is_some() {
+                has_read = true;
+                break;
+            }
+        }
+    }
+    if !has_read {
+        return Ok(bytes.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+        let inc = String::from_utf8_lossy(raw_line);
+        if let Some(rel) = parse_read_file_line(&inc) {
+            let inc_path = PathBuf::from(&rel);
+            let target = if inc_path.is_absolute() {
+                inc_path
+            } else if let Some(dir) = base_dir {
+                dir.join(&inc_path)
+            } else {
+                inc_path
+            };
+            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            if visited.iter().any(|p| p == &canon) {
+                return Err(Error::Invalid(format!(
+                    "cyclic MCNP READ include: {}",
+                    target.display()
+                )));
+            }
+            let sub_bytes = std::fs::read(&target).map_err(|source| Error::Io {
+                path: target.clone(),
+                source,
+            })?;
+            visited.push(canon);
+            let expanded = expand_mcnp_reads(&sub_bytes, target.parent(), visited, depth + 1);
+            visited.pop();
+            let expanded = expanded?;
+            out.extend_from_slice(&expanded);
+            if !expanded.is_empty() && !expanded.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+        } else {
+            out.extend_from_slice(raw_line);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_input_with_meta(path: &Path) -> Result<(Vec<u8>, SourceFormat, Vec<String>)> {
     if llevant_openmc::is_openmc_path(path) {
-        return llevant_openmc::read_input_bytes(path).map_err(|e| match e {
-            llevant_openmc::OpenMcError::Io { path, source } => Error::Io { path, source },
-            other => Error::Invalid(other.to_string()),
-        });
+        let (bytes, warnings) =
+            llevant_openmc::read_input_with_warnings(path).map_err(|e| match e {
+                llevant_openmc::OpenMcError::Io { path, source } => Error::Io { path, source },
+                other => Error::Invalid(other.to_string()),
+            })?;
+        return Ok((bytes, SourceFormat::OpenMc, warnings));
     }
     if llevant_tripoli::is_tripoli_path(path) {
-        return llevant_tripoli::read_input_bytes(path).map_err(|e| match e {
-            llevant_tripoli::TripoliError::Io { path, source } => Error::Io { path, source },
-            other => Error::Invalid(other.to_string()),
-        });
+        let (bytes, warnings) =
+            llevant_tripoli::read_input_with_warnings(path).map_err(|e| match e {
+                llevant_tripoli::TripoliError::Io { path, source } => Error::Io { path, source },
+                other => Error::Invalid(other.to_string()),
+            })?;
+        return Ok((bytes, SourceFormat::Tripoli4, warnings));
     }
     if llevant_dragon::is_dragon_path(path) {
-        return llevant_dragon::read_input_bytes(path).map_err(|e| match e {
-            llevant_dragon::DragonError::Io { path, source } => Error::Io { path, source },
-            other => Error::Invalid(other.to_string()),
-        });
+        let (bytes, warnings) =
+            llevant_dragon::read_input_with_warnings(path).map_err(|e| match e {
+                llevant_dragon::DragonError::Io { path, source } => Error::Io { path, source },
+                other => Error::Invalid(other.to_string()),
+            })?;
+        return Ok((bytes, SourceFormat::Dragon5, warnings));
     }
     let bytes = std::fs::read(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    match translate_input_bytes(&bytes)? {
-        std::borrow::Cow::Owned(v) => Ok(v),
-        std::borrow::Cow::Borrowed(_) => Ok(bytes),
+    let (translated, format, warnings) = translate_input_with_meta(&bytes)?;
+    match translated {
+        Cow::Owned(v) => Ok((v, format, warnings)),
+        Cow::Borrowed(_) => {
+            let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let mut visited = vec![root];
+            let expanded = expand_mcnp_reads(&bytes, path.parent(), &mut visited, 0)?;
+            Ok((expanded, format, warnings))
+        }
     }
+}
+
+/// Read an input file or OpenMC model directory (OpenMC XML, TRIPOLI-4,
+/// DRAGON5 `GEO:`, or MCNP) and return canonical MCNP-compatible bytes alongside
+/// any non-fatal translator warnings.
+pub fn read_input_with_warnings(path: &Path) -> Result<(Vec<u8>, Vec<String>)> {
+    read_input_with_meta(path).map(|(bytes, _, warnings)| (bytes, warnings))
+}
+
+/// Translate raw input bytes from OpenMC XML, TRIPOLI-4, or DRAGON5 (`GEO:`)
+/// into canonical MCNP bytes, or borrow raw MCNP bytes untouched with zero allocation.
+pub fn translate_input_bytes(input: &[u8]) -> Result<Cow<'_, [u8]>> {
+    translate_input_with_meta(input).map(|(bytes, _, _)| bytes)
+}
+
+/// Read an input file or OpenMC model directory (OpenMC XML, TRIPOLI-4,
+/// DRAGON5 `GEO:`, or MCNP) and return canonical MCNP-compatible bytes.
+pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>> {
+    read_input_with_meta(path).map(|(bytes, _, _)| bytes)
 }
 
 impl Model {
@@ -329,15 +468,25 @@ impl Model {
     /// the steps of compiling), and loading stops with [`Error::Cancelled`]
     /// between steps once cancelled.
     pub fn load(
-        path: impl AsRef<std::path::Path>,
+        path: impl AsRef<Path>,
         opts: &Options,
         progress: Option<&Progress>,
     ) -> Result<Model> {
         let t = Instant::now();
         let path = path.as_ref();
-        let bytes = read_input_bytes(path)?;
+        let (bytes, format, warnings) = read_input_with_meta(path)?;
         let read = t.elapsed().as_secs_f64();
-        let mut m = Model::compile(&bytes, opts, progress)?;
+        let none = Progress::new();
+        let progress = progress.unwrap_or(&none);
+        let (mut m, _) = Model::compile_steps_with_meta(
+            &bytes,
+            Some((format, warnings)),
+            opts,
+            progress,
+            7,
+            None,
+        )?;
+        m.build_pending(progress)?;
         m.timings.insert(0, ("read", read));
         Ok(m)
     }
@@ -347,7 +496,7 @@ impl Model {
     pub fn compile(input: &[u8], opts: &Options, progress: Option<&Progress>) -> Result<Model> {
         let none = Progress::new();
         let progress = progress.unwrap_or(&none);
-        let (mut m, _) = Model::compile_steps(input, opts, progress, 7, None)?;
+        let (mut m, _) = Model::compile_steps_with_meta(input, None, opts, progress, 7, None)?;
         m.build_pending(progress)?;
         Ok(m)
     }
@@ -366,8 +515,14 @@ impl Model {
         progress: Option<&Progress>,
     ) -> Result<(Model, Changed)> {
         let none = Progress::new();
-        let (m, changes) =
-            Model::compile_steps(input, opts, progress.unwrap_or(&none), 6, Some(self))?;
+        let (m, changes) = Model::compile_steps_with_meta(
+            input,
+            None,
+            opts,
+            progress.unwrap_or(&none),
+            6,
+            Some(self),
+        )?;
         Ok((m, changes.expect("a recompile reports its changes")))
     }
 
@@ -381,7 +536,10 @@ impl Model {
         progress: Option<&Progress>,
     ) -> Result<Model> {
         let none = Progress::new();
-        Ok(Model::compile_steps(input, opts, progress.unwrap_or(&none), 6, None)?.0)
+        Ok(
+            Model::compile_steps_with_meta(input, None, opts, progress.unwrap_or(&none), 6, None)?
+                .0,
+        )
     }
 
     /// Whether every octree is built (see [`Model::compile_staged`]). Only a
@@ -438,6 +596,9 @@ impl Model {
             lattices: self.lattices.clone(),
             cell_index: self.cell_index.clone(),
             materials: self.materials.clone(),
+            material_sab: self.material_sab.clone(),
+            surface_boundaries: self.surface_boundaries.clone(),
+            source_format: self.source_format,
             tolerance: self.tolerance,
             world: self.world,
             cut: self.cut,
@@ -451,8 +612,9 @@ impl Model {
     /// Parse and compile up to the BVHs, as the first steps of `steps` in
     /// `progress` (the last one, if any, is the octrees), reusing what can
     /// be of `old`.
-    fn compile_steps(
+    fn compile_steps_with_meta(
         input: &[u8],
+        meta: Option<(SourceFormat, Vec<String>)>,
         opts: &Options,
         progress: &Progress,
         steps: usize,
@@ -469,7 +631,10 @@ impl Model {
         };
         stop()?;
         progress.set_stage("parsing");
-        let translated = translate_input_bytes(input)?;
+        let (translated, source_format, warnings) = match meta {
+            Some((fmt, warns)) => (Cow::Borrowed(input), fmt, warns),
+            None => translate_input_with_meta(input)?,
+        };
         let text = String::from_utf8_lossy(&translated);
         let t = Instant::now();
         let parsed = migjorn::Model::parse(&text);
@@ -480,6 +645,14 @@ impl Model {
         // Freeing the parse tree takes most of a second on large models.
         std::thread::spawn(move || drop(parsed));
         let (mut m, changes) = m?;
+        m.source_format = source_format;
+        for message in warnings {
+            m.diagnostics.push(Diagnostic {
+                subject: Subject::Input,
+                message,
+                line: None,
+            });
+        }
         m.timings.insert(0, ("parse", parse));
         Ok((m, changes))
     }
@@ -509,19 +682,53 @@ impl Model {
     /// [`Model::compile`] does the same from bytes, and can be cancelled.
     pub fn from_text(text: &str, opts: &Options) -> Model {
         let t = Instant::now();
-        let translated = translate_input_bytes(text.as_bytes());
-        let parsed = match &translated {
-            Ok(std::borrow::Cow::Owned(bytes)) => {
-                migjorn::Model::parse(&String::from_utf8_lossy(bytes))
-            }
-            _ => migjorn::Model::parse(text),
+        let (parsed, source_format, warnings) = match translate_input_with_meta(text.as_bytes()) {
+            Ok((Cow::Owned(bytes), fmt, warns)) => (
+                migjorn::Model::parse(&String::from_utf8_lossy(&bytes)),
+                fmt,
+                warns,
+            ),
+            Ok((Cow::Borrowed(_), fmt, warns)) => (migjorn::Model::parse(text), fmt, warns),
+            Err(_) => (migjorn::Model::parse(text), SourceFormat::Mcnp, Vec::new()),
         };
         let parse = t.elapsed().as_secs_f64();
         let mut m = Model::from_migjorn(&parsed, opts);
+        m.source_format = source_format;
+        for message in warnings {
+            m.diagnostics.push(Diagnostic {
+                subject: Subject::Input,
+                message,
+                line: None,
+            });
+        }
         m.timings.insert(0, ("parse", parse));
         // Freeing the parse tree takes most of a second on large models.
         std::thread::spawn(move || drop(parsed));
         m
+    }
+
+    /// Compile MCNP, OpenMC XML, TRIPOLI-4, or DRAGON5 input text, returning
+    /// errors from non-MCNP translation or compilation limits.
+    pub fn try_from_text(text: &str, opts: &Options) -> Result<Model> {
+        let t = Instant::now();
+        let (translated, source_format, warnings) = translate_input_with_meta(text.as_bytes())?;
+        let parsed = match &translated {
+            Cow::Owned(bytes) => migjorn::Model::parse(&String::from_utf8_lossy(bytes)),
+            Cow::Borrowed(_) => migjorn::Model::parse(text),
+        };
+        let parse = t.elapsed().as_secs_f64();
+        let (mut m, _) = Compiler::new(&parsed, opts).run_with(&Progress::new(), None)?;
+        m.source_format = source_format;
+        for message in warnings {
+            m.diagnostics.push(Diagnostic {
+                subject: Subject::Input,
+                message,
+                line: None,
+            });
+        }
+        m.timings.insert(0, ("parse", parse));
+        std::thread::spawn(move || drop(parsed));
+        Ok(m)
     }
 
     /// Compile an already parsed model.
@@ -617,6 +824,39 @@ impl Model {
         let mut ids: Vec<i64> = self.materials.keys().copied().collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Physical S(alpha, beta) thermal scattering table names for material `id` (`MTn`).
+    pub fn material_sab(&self, id: i64) -> Option<&[String]> {
+        self.material_sab.get(&id).map(Vec::as_slice)
+    }
+
+    /// Boundary condition recorded for surface `id`.
+    pub fn surface_boundary(&self, id: i64) -> Option<SurfaceBoundary> {
+        self.surface_boundaries.get(&id).copied()
+    }
+
+    /// Originating input format of the compiled model.
+    pub fn source_format(&self) -> SourceFormat {
+        self.source_format
+    }
+
+    /// Append non-fatal input/translator warnings to [`Model::diagnostics`],
+    /// avoiding duplicate messages when loading from a cached model.
+    pub fn push_input_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
+        for message in warnings {
+            if !self
+                .diagnostics
+                .iter()
+                .any(|d| d.subject == Subject::Input && d.message == message)
+            {
+                self.diagnostics.push(Diagnostic {
+                    subject: Subject::Input,
+                    message,
+                    line: None,
+                });
+            }
+        }
     }
 
     /// Universe 0's problem box, when its `IMP:N=0` cells bound one: the
@@ -769,12 +1009,24 @@ struct RawCell {
     /// `TRCL`: map from the main frame to the frame the cell is written in.
     trcl: Option<Affine>,
     imp_zero: bool,
+    temperature_k: Option<f64>,
     code: Vec<u32>,
     /// Leaves (position in `code`) whose surface must be moved by a TRCL.
     pending: Vec<(usize, Affine)>,
     unsupported: Option<String>,
 }
 
+#[derive(Clone, Default)]
+struct CellParamOverride {
+    imp_zero: Option<bool>,
+    universe: Option<i64>,
+    lattice: Option<u8>,
+    trcl: Option<Affine>,
+    fill: Option<RawFill>,
+    temperature_k: Option<f64>,
+}
+
+#[derive(Clone)]
 enum RawFill {
     Single(i64, Option<Affine>),
     Array {
@@ -789,6 +1041,10 @@ struct Compiler<'a> {
     opts: &'a Options,
     transforms: FxHashMap<i64, Result<Affine, String>>,
     surf_slots: FxHashMap<i64, Result<SurfSlot, String>>,
+    surface_boundaries: FxHashMap<i64, SurfaceBoundary>,
+    material_sab: FxHashMap<i64, Vec<String>>,
+    cell_param_overrides: Vec<CellParamOverride>,
+    handled_param_slots: FxHashSet<u32>,
     shapes: Vec<Shape>,
     surface_ids: Vec<SurfaceId>,
     diagnostics: Vec<Diagnostic>,
@@ -802,6 +1058,10 @@ impl<'a> Compiler<'a> {
             opts,
             transforms: FxHashMap::default(),
             surf_slots: FxHashMap::default(),
+            surface_boundaries: FxHashMap::default(),
+            material_sab: FxHashMap::default(),
+            cell_param_overrides: Vec::new(),
+            handled_param_slots: FxHashSet::default(),
             shapes: Vec::new(),
             surface_ids: Vec::new(),
             diagnostics: Vec::new(),
@@ -841,6 +1101,7 @@ impl<'a> Compiler<'a> {
         stop()?;
         progress.set_stage("surfaces");
         self.compile_transforms();
+        self.compile_data_cell_params();
         self.compile_surfaces();
         self.lap("surfaces", &mut t);
         progress.step();
@@ -852,11 +1113,12 @@ impl<'a> Compiler<'a> {
         stop()?;
         progress.set_stage("assembling");
         let mut model = self.assemble(raw);
-        assert!(
-            model.shapes.len() < crate::trace::MAX_SURFACES,
-            "more than {} compiled surfaces",
-            crate::trace::MAX_SURFACES
-        );
+        if model.shapes.len() >= crate::trace::MAX_SURFACES {
+            return Err(Error::Invalid(format!(
+                "more than {} compiled surfaces",
+                crate::trace::MAX_SURFACES
+            )));
+        }
         self.lap("assemble", &mut t);
         progress.step();
         stop()?;
@@ -893,7 +1155,7 @@ impl<'a> Compiler<'a> {
             c
         });
         model.diagnostics.extend(self.diagnostics);
-        place_diagnostics(self.src, &mut model.diagnostics);
+        place_diagnostics(self.src, &self.handled_param_slots, &mut model.diagnostics);
         model.timings = self.timings;
         Ok((model, changes))
     }
@@ -909,13 +1171,168 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn compile_data_cell_params(&mut self) {
+        let n_cells = self.src.cells().count();
+        self.cell_param_overrides = vec![CellParamOverride::default(); n_cells];
+        for c in self.src.data_cards() {
+            let Some(mnem) = c.mnemonic().map(|m| m.to_ascii_lowercase()) else {
+                continue;
+            };
+            if mnem == "mt" {
+                if let Some(mat_id) = c.number() {
+                    let tables: Vec<String> = c.values().words().map(str::to_owned).collect();
+                    self.material_sab.entry(mat_id).or_insert(tables);
+                }
+                continue;
+            }
+            if c.number().is_some() {
+                continue;
+            }
+            match mnem.as_str() {
+                "imp"
+                    if c.particle().is_some_and(|p| {
+                        p.split(',').any(|x| x.trim().eq_ignore_ascii_case("n"))
+                    }) =>
+                {
+                    if let Ok(vals) = c.values().expand() {
+                        self.handled_param_slots.insert(c.slot());
+                        for (i, v) in vals.into_iter().enumerate().take(n_cells) {
+                            if let Some(x) = v {
+                                self.cell_param_overrides[i].imp_zero = Some(x == 0.0);
+                            }
+                        }
+                    }
+                }
+                "u" => {
+                    if let Ok(vals) = c.values().expand() {
+                        self.handled_param_slots.insert(c.slot());
+                        for (i, v) in vals.into_iter().enumerate().take(n_cells) {
+                            if let Some(x) = v {
+                                self.cell_param_overrides[i].universe =
+                                    Some((x.round() as i64).abs());
+                            }
+                        }
+                    }
+                }
+                "lat" => {
+                    if let Ok(vals) = c.values().expand() {
+                        if vals.iter().all(|v| {
+                            v.is_none_or(|x| x >= 0.0 && (x - x.round()).abs() < 1e-9 && x <= 255.0)
+                        }) {
+                            self.handled_param_slots.insert(c.slot());
+                            for (i, v) in vals.into_iter().enumerate().take(n_cells) {
+                                if let Some(x) = v {
+                                    self.cell_param_overrides[i].lattice = Some(x.round() as u8);
+                                }
+                            }
+                        }
+                    }
+                }
+                "fill" => {
+                    let has_group_or_range = c
+                        .values()
+                        .words()
+                        .any(|w| w.contains('(') || w.contains(')') || w.contains(':'));
+                    if !has_group_or_range {
+                        if let Ok(vals) = c.values().expand() {
+                            if vals
+                                .iter()
+                                .all(|v| v.is_none_or(|x| (x - x.round()).abs() < 1e-9))
+                            {
+                                self.handled_param_slots.insert(c.slot());
+                                for (i, v) in vals.into_iter().enumerate().take(n_cells) {
+                                    if let Some(x) = v {
+                                        let u = (x.round() as i64).abs();
+                                        if u != 0 {
+                                            self.cell_param_overrides[i].fill =
+                                                Some(RawFill::Single(u, None));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "trcl" => {
+                    let has_group = c
+                        .values()
+                        .words()
+                        .any(|w| w.contains('(') || w.contains(')'));
+                    if !has_group {
+                        if let Ok(vals) = c.values().expand() {
+                            if vals
+                                .iter()
+                                .all(|v| v.is_none_or(|x| x >= 0.0 && (x - x.round()).abs() < 1e-9))
+                            {
+                                let mut all_ok = true;
+                                let mut resolved = Vec::with_capacity(vals.len().min(n_cells));
+                                for v in vals.into_iter().take(n_cells) {
+                                    match v {
+                                        None => resolved.push(None),
+                                        Some(x) => {
+                                            let tr_id = x.round() as i64;
+                                            if tr_id == 0 {
+                                                resolved.push(None);
+                                            } else if let Some(Ok(aff)) =
+                                                self.transforms.get(&tr_id)
+                                            {
+                                                resolved.push(Some(*aff));
+                                            } else {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if all_ok {
+                                    self.handled_param_slots.insert(c.slot());
+                                    for (i, aff) in resolved.into_iter().enumerate() {
+                                        if let Some(a) = aff {
+                                            self.cell_param_overrides[i].trcl = Some(a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "tmp" => {
+                    if let Ok(vals) = c.values().expand() {
+                        for (i, v) in vals.into_iter().enumerate().take(n_cells) {
+                            if let Some(mev) = v.filter(|&t| t > 0.0) {
+                                self.cell_param_overrides[i].temperature_k =
+                                    Some(mev / 8.617_333_262e-11);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn compile_surfaces(&mut self) {
+        type BuiltSurface = (
+            i64,
+            bool,
+            SurfaceBoundary,
+            std::result::Result<Vec<Shape>, String>,
+        );
         let slots: Vec<u32> = self.src.surfaces().map(|s| s.slot()).collect();
-        let built: Vec<(i64, bool, Result<Vec<Shape>, String>)> = slots
+        let built: Vec<BuiltSurface> = slots
             .par_iter()
             .filter_map(|&slot| {
                 let v = self.src.surface_at(slot)?;
                 let id = v.id()?;
+                let boundary = if v.reflective() {
+                    SurfaceBoundary::Reflective
+                } else if v.white() {
+                    SurfaceBoundary::White
+                } else if let Some(n) = v.transform().filter(|&n| n < 0) {
+                    SurfaceBoundary::Periodic(n.abs())
+                } else {
+                    SurfaceBoundary::Transmission
+                };
                 let is_macro = v
                     .mnemonic()
                     .is_some_and(|k| surface::macrobody_facets(&k.to_ascii_uppercase()).is_some());
@@ -936,16 +1353,16 @@ impl<'a> Compiler<'a> {
                     build_surface(kind, &coeffs, tr)
                 })()
                 .map_err(|e| format!("surface {id}: {e}"));
-                Some((id, is_macro, res))
+                Some((id, is_macro, boundary, res))
             })
             .collect();
         let n: usize = built
             .iter()
-            .map(|(_, _, r)| r.as_ref().map_or(0, |v| v.len()))
+            .map(|(_, _, _, r)| r.as_ref().map_or(0, |v| v.len()))
             .sum();
         self.shapes.reserve(n);
         self.surface_ids.reserve(n);
-        for (id, is_macro, res) in built {
+        for (id, is_macro, boundary, res) in built {
             if self.surf_slots.contains_key(&id) {
                 self.diagnostics.push(Diagnostic {
                     subject: Subject::Surface(id),
@@ -954,6 +1371,7 @@ impl<'a> Compiler<'a> {
                 });
                 continue;
             }
+            self.surface_boundaries.insert(id, boundary);
             let slot = match res {
                 Ok(shapes) => {
                     let first = self.shapes.len() as u32;
@@ -991,9 +1409,10 @@ impl<'a> Compiler<'a> {
         let slots: Vec<u32> = self.src.cells().map(|c| c.slot()).collect();
         slots
             .par_iter()
-            .filter_map(|&slot| {
+            .enumerate()
+            .filter_map(|(idx, &slot)| {
                 let v = self.src.cell_at(slot)?;
-                Some(self.compile_cell(v))
+                Some(self.compile_cell(idx, v))
             })
             .collect()
     }
@@ -1014,7 +1433,7 @@ impl<'a> Compiler<'a> {
         Ok(chain)
     }
 
-    fn compile_cell(&self, v: migjorn::Cell<'a>) -> RawCell {
+    fn compile_cell(&self, idx: usize, v: migjorn::Cell<'a>) -> RawCell {
         let id = v.id().unwrap_or(0);
         let mut out = RawCell {
             id,
@@ -1025,19 +1444,21 @@ impl<'a> Compiler<'a> {
             lattice: 0,
             trcl: None,
             imp_zero: false,
+            temperature_k: None,
             code: Vec::new(),
             pending: Vec::new(),
             unsupported: None,
         };
-        if let Err(e) = self.read_cell(v, &mut out) {
+        if let Err(e) = self.read_cell(idx, v, &mut out) {
             out.unsupported = Some(format!("cell {id}: {e}"));
         }
         out
     }
 
-    fn read_cell(&self, v: migjorn::Cell<'a>, out: &mut RawCell) -> Result<(), String> {
+    fn read_cell(&self, idx: usize, v: migjorn::Cell<'a>, out: &mut RawCell) -> Result<(), String> {
         let chain = self.like_chain(v)?;
         let base = *chain.last().unwrap();
+        let ov = self.cell_param_overrides.get(idx);
         out.material = base.material().unwrap_or(0);
         out.density = if out.material == 0 {
             0.0
@@ -1058,14 +1479,25 @@ impl<'a> Compiler<'a> {
         }
         if let Some(u) = first(&chain, |c| c.universe())? {
             out.universe = u.abs();
+        } else if let Some(u) = ov.and_then(|o| o.universe) {
+            out.universe = u;
         }
         // Neutron importance: the first `IMP` entry along the chain whose
         // particle list names `n` (one value for every particle it lists).
         if let Some(x) = first(&chain, |c| c.importance("n"))? {
             out.imp_zero = x == 0.0;
+        } else if let Some(iz) = ov.and_then(|o| o.imp_zero) {
+            out.imp_zero = iz;
         }
         out.trcl = self.trcl(&chain).map_err(|e| format!("TRCL: {e}"))?;
+        if out.trcl.is_none() {
+            if let Some(tr) = ov.and_then(|o| o.trcl) {
+                out.trcl = Some(tr);
+            }
+        }
         if let Some(lat) = first(&chain, |c| c.lattice())? {
+            out.lattice = lat;
+        } else if let Some(lat) = ov.and_then(|o| o.lattice) {
             out.lattice = lat;
         }
         if let Some(fill) = first(&chain, |c| c.fill())? {
@@ -1085,7 +1517,10 @@ impl<'a> Compiler<'a> {
                         .collect::<Result<_, String>>()?,
                 },
             });
+        } else if let Some(f) = ov.and_then(|o| o.fill.clone()) {
+            out.fill = Some(f);
         }
+        out.temperature_k = ov.and_then(|o| o.temperature_k);
 
         let ast = self.parse_geometry(base)?;
         expr::lower(&ast, self, out.trcl, &mut out.code, &mut out.pending)?;
@@ -1239,6 +1674,7 @@ impl<'a> Compiler<'a> {
                 bbox: Aabb::INFINITE,
                 fill,
                 imp_zero: rc.imp_zero,
+                temperature_k: rc.temperature_k,
                 unsupported: unsupported.map(String::into_boxed_str),
             });
         }
@@ -1253,6 +1689,9 @@ impl<'a> Compiler<'a> {
             lattices,
             cell_index,
             materials: self.materials(),
+            material_sab: std::mem::take(&mut self.material_sab),
+            surface_boundaries: std::mem::take(&mut self.surface_boundaries),
+            source_format: SourceFormat::Mcnp,
             tolerance: self.opts.tolerance,
             world: Aabb::EMPTY,
             cut: None,
@@ -1432,8 +1871,15 @@ fn first<'a, T>(
 /// read, and give every diagnostic the line of its card. Line numbers cost a
 /// pass over the input, so they are only computed when there is something
 /// to report.
-fn place_diagnostics(src: &migjorn::Model, diags: &mut Vec<Diagnostic>) {
-    let ignored: Vec<_> = src.cell_parameter_cards().collect();
+fn place_diagnostics(
+    src: &migjorn::Model,
+    handled_slots: &FxHashSet<u32>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let ignored: Vec<_> = src
+        .cell_parameter_cards()
+        .filter(|c| !handled_slots.contains(&c.slot()))
+        .collect();
     if diags.is_empty() && ignored.is_empty() {
         return;
     }
@@ -1451,7 +1897,7 @@ fn place_diagnostics(src: &migjorn::Model, diags: &mut Vec<Diagnostic>) {
             subject: Subject::Input,
             message: format!(
                 "data card `{}` can set cell parameters (IMP, U, FILL, TRCL, LAT), which \
-                 llevant reads only from cell cards: the geometry may differ from MCNP's",
+                 llevant reads with limitations: the geometry may differ from MCNP's",
                 c.name().unwrap_or("#")
             ),
             line: src.line_of(c.slot()),
@@ -1460,7 +1906,7 @@ fn place_diagnostics(src: &migjorn::Model, diags: &mut Vec<Diagnostic>) {
 }
 
 /// Mark cells whose fill closes a cycle of universes as unsupported.
-fn break_fill_cycles(model: &mut Model, diags: &mut Vec<Diagnostic>) {
+pub(crate) fn break_fill_cycles(model: &mut Model, diags: &mut Vec<Diagnostic>) {
     let n = model.units.len();
     // Edges of each unit: (filling cell, filled unit).
     let edges: Vec<Vec<(u32, usize)>> = (0..n)
@@ -1561,7 +2007,11 @@ pub(crate) fn compute_boxes(model: &mut Model, world: f64) {
 
 /// [`compute_boxes`], taking the boxes of units unchanged from `base`'s old
 /// model from it. Returns, for each unit, the old unit it took them from.
-fn compute_boxes_with(model: &mut Model, world: f64, base: Option<&Base>) -> Vec<Option<u32>> {
+pub(crate) fn compute_boxes_with(
+    model: &mut Model,
+    world: f64,
+    base: Option<&Base>,
+) -> Vec<Option<u32>> {
     let mut from = vec![None; model.units.len()];
     model.world = Aabb {
         lo: [-world; 3],

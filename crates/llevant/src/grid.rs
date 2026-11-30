@@ -303,16 +303,21 @@ impl Octree {
         let mut progs = vec![PROG_FULL; self.items.len()];
         let mut arena = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
         for (part, entries) in parts {
-            let base = arena.len() as u32;
+            let Some(base) = u32::try_from(arena.len()).ok() else {
+                self.progs = vec![PROG_FULL; self.items.len()];
+                self.arena.clear();
+                return;
+            };
+            if base.saturating_add(part.len() as u32) >= PROG_TRUE {
+                self.progs = vec![PROG_FULL; self.items.len()];
+                self.arena.clear();
+                return;
+            }
             for (k, p) in entries {
                 progs[k as usize] = if p < PROG_TRUE { base + p } else { p };
             }
             arena.extend(part);
         }
-        assert!(
-            arena.len() < PROG_TRUE as usize,
-            "residual programs too large"
-        );
         self.progs = progs;
         self.arena = arena;
     }

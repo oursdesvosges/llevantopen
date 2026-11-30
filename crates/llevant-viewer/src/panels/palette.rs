@@ -485,6 +485,14 @@ fn commands(doc: Option<&Document>) -> Vec<Entry> {
         e(icons::SAVE, "Save view", "Ctrl+S", vec![Command::SaveView]),
         e(icons::KEYS, "Keys and mouse", "F1", vec![Command::ShowKeys]),
     ];
+    for p in crate::theme::ThemePreset::ALL {
+        v.push(e(
+            icons::EFFECTS,
+            &format!("Theme: {}", p.name()),
+            "",
+            vec![Command::Theme(p)],
+        ));
+    }
     if let Some(d) = doc {
         if let Some(q) = &d.selection.query {
             v.push(e(

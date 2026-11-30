@@ -67,6 +67,13 @@ def from_tripoli(
     grid: Literal["auto", "always", "off"] = "auto",
 ) -> Model:
     """Translate a TRIPOLI-4 deck (path or text) and compile it as a :class:`Model`."""
+    if isinstance(source, os.PathLike) or (
+        isinstance(source, str) and "\n" not in source and Path(source).is_file()
+    ):
+        tripoli_to_mcnp(source)
+        return load(
+            source, tolerance=tolerance, world_half_size=world_half_size, grid=grid
+        )
     mcnp = tripoli_to_mcnp(source)
     return from_text(
         mcnp, tolerance=tolerance, world_half_size=world_half_size, grid=grid
@@ -97,6 +104,13 @@ def from_dragon(
     grid: Literal["auto", "always", "off"] = "auto",
 ) -> Model:
     """Translate a DRAGON5 ``GEO:`` procedure (path or text) and compile it as a :class:`Model`."""
+    if isinstance(source, os.PathLike) or (
+        isinstance(source, str) and "\n" not in source and Path(source).is_file()
+    ):
+        dragon_to_mcnp(source)
+        return load(
+            source, tolerance=tolerance, world_half_size=world_half_size, grid=grid
+        )
     mcnp = dragon_to_mcnp(source)
     return from_text(
         mcnp, tolerance=tolerance, world_half_size=world_half_size, grid=grid

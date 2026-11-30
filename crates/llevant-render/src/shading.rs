@@ -399,6 +399,203 @@ pub fn render_image(paint: &Paint, probes: &[Probe], camera: &Camera) -> Result<
     Ok(img)
 }
 
+/// Screen-space ambient occlusion settings, matching the desktop viewer.
+#[derive(Clone, Copy, Debug)]
+pub struct AmbientOcclusion {
+    /// Sampling disc radius in pixels.
+    pub radius_px: f32,
+    /// Occlusion darkening strength (`0..1`).
+    pub strength: f32,
+    /// Minimum tangent-plane height threshold, as a fraction of hit depth.
+    pub min_depth: f32,
+    /// Maximum 3D distance threshold, as a fraction of hit depth.
+    pub max_depth: f32,
+}
+
+impl Default for AmbientOcclusion {
+    fn default() -> Self {
+        Self {
+            radius_px: 12.0,
+            strength: 0.5,
+            min_depth: 0.002,
+            max_depth: 0.1,
+        }
+    }
+}
+
+/// 3D edge-outline settings, matching the desktop viewer.
+#[derive(Clone, Copy, Debug)]
+pub struct Outline3d {
+    /// Blend weight towards `colour` (`0..1`).
+    pub strength: f32,
+    /// Relative hit-depth jump threshold (`|tp - tq| > depth_jump * min(tp, tq)`).
+    pub depth_jump: f32,
+    /// Minimum dot product between adjacent surface normals before outlining.
+    pub min_cos: f32,
+    /// Outline RGB colour in `0..1`.
+    pub colour: [f32; 3],
+}
+
+impl Default for Outline3d {
+    fn default() -> Self {
+        Self {
+            strength: 0.55,
+            depth_jump: 0.02,
+            min_cos: 0.8,
+            colour: [0.0; 3],
+        }
+    }
+}
+
+fn check_post_buffers(rgb: &[u8], probes: &[Probe], camera: &Camera) -> Result<()> {
+    let w = camera.width;
+    let h = camera.height;
+    let n = w
+        .checked_mul(h)
+        .ok_or_else(|| llevant::Error::Invalid("image size overflows".into()))?;
+    if probes.len() != n {
+        return Err(llevant::Error::Invalid(format!(
+            "got {} probes for a {w}×{h} image (expected {n})",
+            probes.len()
+        )));
+    }
+    if rgb.len() != 3 * n {
+        return Err(llevant::Error::Invalid(format!(
+            "got {} bytes for a {w}×{h} RGB image (expected {})",
+            rgb.len(),
+            3 * n
+        )));
+    }
+    Ok(())
+}
+
+/// Darken crevices and corners in place with 16-tap tangent-plane SSAO.
+///
+/// Mirrors the desktop viewer's `ssao.wgsl` pass so CLI and Python renders
+/// keep depth cues without touching [`render_image`] pixel output.
+pub fn apply_ssao(
+    rgb: &mut [u8],
+    probes: &[Probe],
+    camera: &Camera,
+    ao: &AmbientOcclusion,
+) -> Result<()> {
+    check_post_buffers(rgb, probes, camera)?;
+    if ao.strength <= 0.0 || ao.radius_px <= 0.0 {
+        return Ok(());
+    }
+    let w = camera.width;
+    let wi = w as i32;
+    let hi = camera.height as i32;
+    rgb.par_chunks_mut(3).enumerate().for_each(|(k, px)| {
+        let p = &probes[k];
+        if p.what == Found::Miss || p.normal == [0.0; 3] {
+            return;
+        }
+        let x = (k % w) as i32;
+        let y = (k / w) as i32;
+        let here = camera.point(k % w, k / w, p.t);
+        let spin = (((x as u32)
+            .wrapping_mul(7)
+            .wrapping_add((y as u32).wrapping_mul(13)))
+            % 16) as f32
+            * std::f32::consts::FRAC_PI_8;
+        let mut occluded = 0.0f32;
+        let mut total = 0.0f32;
+        // Orthographic rays carry camera plane distance rather than perspective
+        // frustum scaling, so scale AO depth bounds by ortho world height there.
+        let depth_scale = camera.ortho.unwrap_or(p.t);
+        let min_h = ao.min_depth as f64 * depth_scale;
+        let max_d2 = (ao.max_depth as f64 * depth_scale).powi(2);
+        for sample in 0..16u32 {
+            let a = sample as f32 * 2.3999632 + spin;
+            let r = ao.radius_px * ((sample as f32 + 0.5) / 16.0).sqrt();
+            let qx = x + (a.cos() * r) as i32;
+            let qy = y + (a.sin() * r) as i32;
+            if qx < 0 || qy < 0 || qx >= wi || qy >= hi {
+                continue;
+            }
+            total += 1.0;
+            let pq = &probes[qy as usize * w + qx as usize];
+            if pq.what == Found::Miss {
+                continue;
+            }
+            let there = camera.point(qx as usize, qy as usize, pq.t);
+            let dx = there[0] - here[0];
+            let dy = there[1] - here[1];
+            let dz = there[2] - here[2];
+            let height = dx * p.normal[0] + dy * p.normal[1] + dz * p.normal[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if height > min_h && d2 < max_d2 {
+                occluded += 1.0;
+            }
+        }
+        if total > 0.0 && occluded > 0.0 {
+            let factor = (1.0 - ao.strength * (occluded / total)).clamp(0.0, 1.0);
+            for ch in px.iter_mut() {
+                let lin = srgb_to_linear(f32::from(*ch) / 255.0) * factor;
+                *ch = (llevant_scene::materials::linear_to_srgb(lin) * 255.0 + 0.5)
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Draw crisp 3D edge outlines in place from cell, depth, and normal discontinuities.
+///
+/// Mirrors the desktop viewer's `outline.wgsl` pass.
+pub fn apply_outlines(
+    rgb: &mut [u8],
+    probes: &[Probe],
+    camera: &Camera,
+    outline: &Outline3d,
+) -> Result<()> {
+    check_post_buffers(rgb, probes, camera)?;
+    if outline.strength <= 0.0 {
+        return Ok(());
+    }
+    let wu = camera.width;
+    let hu = camera.height;
+    let depth_jump = outline.depth_jump as f64;
+    let min_cos = outline.min_cos as f64;
+    let is_edge = |p: &Probe, q: &Probe| -> bool {
+        let hp = p.what != Found::Miss;
+        let hq = q.what != Found::Miss;
+        if hp != hq {
+            return true;
+        }
+        if !hp {
+            return false;
+        }
+        if p.what != q.what {
+            return true;
+        }
+        if (p.t - q.t).abs() > depth_jump * p.t.min(q.t) {
+            return true;
+        }
+        if p.normal == [0.0; 3] || q.normal == [0.0; 3] {
+            return false;
+        }
+        let dot = p.normal[0] * q.normal[0] + p.normal[1] * q.normal[1] + p.normal[2] * q.normal[2];
+        dot < min_cos
+    };
+    let s = outline.strength.clamp(0.0, 1.0);
+    let target = outline.colour.map(|c| c * 255.0);
+    rgb.par_chunks_mut(3).enumerate().for_each(|(k, px)| {
+        let x = k % wu;
+        let y = k / wu;
+        let p = &probes[k];
+        let right = x + 1 < wu && is_edge(p, &probes[k + 1]);
+        let down = !right && y + 1 < hu && is_edge(p, &probes[k + wu]);
+        if right || down {
+            for (ch, &tc) in px.iter_mut().zip(target.iter()) {
+                *ch = ((*ch as f32) * (1.0 - s) + tc * s + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +638,124 @@ mod tests {
         assert!(deep[2] > deep[1] && deep[1] > 5.0 * deep[0], "{deep:?}");
         let half = surface(water.albedo, 0.3, 1.0, 0.5, v, v, &rig);
         assert!(half.iter().all(|x| x.is_finite()));
+    }
+
+    fn test_camera(width: usize, height: usize) -> Camera {
+        Camera {
+            eye: [0.0, 0.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 45.0,
+            width,
+            height,
+            reach: 100.0,
+            cut: llevant::Cutaway::none(),
+            ortho: None,
+        }
+    }
+
+    #[test]
+    fn ssao_darkens_concave_corner() {
+        let cam = test_camera(16, 16);
+        let mut probes = vec![
+            Probe {
+                t: 10.0,
+                what: Found::Cell(1),
+                instance: None,
+                normal: [0.0, 0.0, 1.0],
+                veils: Default::default(),
+            };
+            16 * 16
+        ];
+        for y in 0..16 {
+            for x in 8..16 {
+                probes[y * 16 + x].t = 9.5;
+            }
+        }
+        let mut rgb = vec![200u8; 16 * 16 * 3];
+        apply_ssao(&mut rgb, &probes, &cam, &AmbientOcclusion::default()).unwrap();
+        let corner = rgb[(8 * 16 + 7) * 3];
+        let raised = rgb[(8 * 16 + 12) * 3];
+        assert!(corner < 200, "concave corner should darken, got {corner}");
+        assert_eq!(raised, 200, "unoccluded top should keep base brightness");
+    }
+
+    #[test]
+    fn outlines_mark_edges_and_folds() {
+        let cam = test_camera(4, 4);
+        let flat = Probe {
+            t: 10.0,
+            what: Found::Cell(1),
+            instance: None,
+            normal: [0.0, 0.0, 1.0],
+            veils: Default::default(),
+        };
+        let mut probes = vec![flat; 16];
+        probes[1].what = Found::Cell(2);
+        probes[2].what = Found::Cell(2);
+        probes[2].t = 12.0;
+        probes[3].what = Found::Cell(2);
+        probes[3].t = 12.0;
+        probes[3].normal = [0.0, 1.0, 0.0];
+        let mut rgb = vec![200u8; 16 * 3];
+        apply_outlines(&mut rgb, &probes, &cam, &Outline3d::default()).unwrap();
+        // (0,0) borders Cell(2), (1,0) borders t=12, (2,0) borders tilted normal.
+        assert_eq!(rgb[0], 90);
+        assert_eq!(rgb[3], 90);
+        assert_eq!(rgb[6], 90);
+        // Bottom row interior pixel is smooth within Cell(1).
+        assert_eq!(rgb[(3 * 4 + 2) * 3], 200);
+    }
+
+    #[test]
+    fn ortho_ssao_is_eye_distance_invariant() {
+        let mut cam_near = test_camera(16, 16);
+        cam_near.ortho = Some(20.0);
+        let mut cam_far = test_camera(16, 16);
+        cam_far.eye = [0.0, 0.0, 100.0];
+        cam_far.reach = 200.0;
+        cam_far.ortho = Some(20.0);
+
+        let make = |t_base: f64| {
+            let mut probes = vec![
+                Probe {
+                    t: t_base,
+                    what: Found::Cell(1),
+                    instance: None,
+                    normal: [0.0, 0.0, 1.0],
+                    veils: Default::default(),
+                };
+                16 * 16
+            ];
+            for y in 0..16 {
+                for x in 8..16 {
+                    probes[y * 16 + x].t = t_base - 0.5;
+                }
+            }
+            let mut rgb = vec![200u8; 16 * 16 * 3];
+            let cam = if t_base < 50.0 { &cam_near } else { &cam_far };
+            apply_ssao(&mut rgb, &probes, cam, &AmbientOcclusion::default()).unwrap();
+            rgb
+        };
+        assert_eq!(make(10.0), make(100.0));
+    }
+
+    #[test]
+    fn cutaway_zero_normal_not_outlined() {
+        let cam = test_camera(4, 2);
+        let interior = Probe {
+            t: 10.0,
+            what: Found::Cell(1),
+            instance: None,
+            normal: [0.0; 3],
+            veils: Default::default(),
+        };
+        let probes = vec![interior; 8];
+        let mut rgb = vec![200u8; 8 * 3];
+        apply_outlines(&mut rgb, &probes, &cam, &Outline3d::default()).unwrap();
+        assert!(
+            rgb.iter().all(|&c| c == 200),
+            "interior zero-normal pixels should not outline"
+        );
     }
 }

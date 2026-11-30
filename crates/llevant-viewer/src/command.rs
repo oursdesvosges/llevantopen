@@ -467,6 +467,8 @@ pub enum Command {
     DeleteView(usize),
     /// The keys window.
     ShowKeys,
+    /// Switch the active viewer theme preset.
+    Theme(crate::theme::ThemePreset),
     /// The 3D view, the slice, as PNG next to the input.
     Export3d,
     ExportSlice,

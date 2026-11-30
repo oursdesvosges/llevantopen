@@ -226,18 +226,36 @@ impl Field {
     /// or an index), `bins` for MCTAL's other dimensions (`{"m": 1}`),
     /// `error` for relative errors.
     #[staticmethod]
-    #[pyo3(signature = (model, path, *, tally = None, energy = "total", time = "total", bins = None, error = false))]
+    #[pyo3(signature = (model, path, *, tally = None, energy = "total", time = "total", bins = None, error = false, run_input = None))]
     #[allow(clippy::too_many_arguments)]
     fn read(
         py: Python<'_>,
-        model: &Model,
+        model: &Bound<'_, Model>,
         path: PathBuf,
         tally: Option<u32>,
         energy: &str,
         time: &str,
         bins: Option<std::collections::HashMap<String, Bound<'_, PyAny>>>,
         error: bool,
-    ) -> PyResult<Field> {
+        run_input: Option<PathBuf>,
+    ) -> PyResult<Py<Field>> {
+        let is_h5 = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("h5") || e.eq_ignore_ascii_case("hdf5"));
+        if is_h5 {
+            let kwargs = pyo3::types::PyDict::new(py);
+            if let Some(t) = tally {
+                kwargs.set_item("tally", t)?;
+            }
+            if energy != "total" {
+                kwargs.set_item("energy", energy)?;
+            }
+            kwargs.set_item("error", error)?;
+            let mod_omc = py.import("llevant._openmc")?;
+            let obj = mod_omc.call_method("read_openmc_tally", (model, path), Some(&kwargs))?;
+            return Ok(obj.extract::<Py<Field>>()?);
+        }
         let mut choice = TallyChoice {
             tally,
             energy: energy.parse::<Bin>().map_err(err)?,
@@ -249,12 +267,20 @@ impl Field {
             let bin = bin.str()?.to_string().parse::<Bin>().map_err(err)?;
             choice.set_bin(&dim, bin).map_err(err)?;
         }
-        let m = model.inner.clone();
-        let input = model.input_path();
+        let m_ref = model.borrow();
+        let m = m_ref.inner.clone();
+        let input = run_input.or_else(|| m_ref.input_path());
+        drop(m_ref);
         let f = py
             .detach(|| rf::read(&m, &path, input.as_deref(), &choice))
             .map_err(err)?;
-        Ok(Field::new(model, f, "", ""))
+        Py::new(
+            py,
+            Field {
+                model: m,
+                inner: Overlay::new(Arc::new(f)),
+            },
+        )
     }
 
     /// What the values are (shown on the legend).
@@ -356,16 +382,82 @@ impl Field {
         }
     }
 
+    /// The same field with another colour ramp (`"viridis"`, `"turbo"`, `"inferno"`, `"grey"`).
+    fn with_ramp(&self, ramp: &str) -> PyResult<Field> {
+        let ramp = llevant_render::scale::Ramp::from_name(ramp).ok_or_else(|| {
+            invalid(format!(
+                "ramp: `{ramp}` (expected viridis, turbo, inferno, or grey)"
+            ))
+        })?;
+        let mut f = self.inner.clone();
+        f.look.scale.ramp = ramp;
+        Ok(Field {
+            model: self.model.clone(),
+            inner: f,
+        })
+    }
+
+    /// The same field quantized into `bands` discrete colour bands (0 for continuous, or 2..=64).
+    fn with_bands(&self, bands: u32) -> PyResult<Field> {
+        if bands != 0 && !(2..=64).contains(&bands) {
+            return Err(invalid("bands: 0 (continuous) or 2 to 64"));
+        }
+        let mut f = self.inner.clone();
+        f.look.scale.bands = bands;
+        Ok(Field {
+            model: self.model.clone(),
+            inner: f,
+        })
+    }
+
+    /// The same field drawing only values within `[low, high]` (`None` for unbounded).
+    #[pyo3(signature = (low = None, high = None))]
+    fn with_threshold(&self, low: Option<f64>, high: Option<f64>) -> PyResult<Field> {
+        if let (Some(a), Some(b)) = (low, high) {
+            if a > b {
+                return Err(invalid("threshold: give low <= high"));
+            }
+        }
+        let mut f = self.inner.clone();
+        f.look.threshold = [low, high];
+        Ok(Field {
+            model: self.model.clone(),
+            inner: f,
+        })
+    }
+
+    /// The same field highlighting out-of-range values with `#rrggbb` colours (`None` keeps scale ends).
+    #[pyo3(signature = (*, below = None, above = None))]
+    fn with_out_of_range(&self, below: Option<&str>, above: Option<&str>) -> PyResult<Field> {
+        let mut f = self.inner.clone();
+        f.look.below = below.map(|s| parse_hex(s, "below")).transpose()?;
+        f.look.above = above.map(|s| parse_hex(s, "above")).transpose()?;
+        Ok(Field {
+            model: self.model.clone(),
+            inner: f,
+        })
+    }
+
     /// The value at a point, None where the field has none.
     #[pyo3(signature = (x, y = None, z = None))]
-    fn value(&self, x: &Bound<'_, PyAny>, y: Option<f64>, z: Option<f64>) -> PyResult<Option<f64>> {
+    fn value(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: Option<f64>,
+        z: Option<f64>,
+    ) -> PyResult<Option<f64>> {
         let p = match (y, z) {
             (Some(y), Some(z)) => [x.extract::<f64>()?, y, z],
             (None, None) => vec3(x, "point")?,
             _ => return Err(invalid("give x, y and z, or one (x, y, z)")),
         };
-        let l = self.model.classify_point(p);
-        Ok(self.inner.field.value(&self.model, &l, p))
+        let m = &self.model;
+        let f = &self.inner.field;
+        Ok(py.detach(|| {
+            let l = m.classify_point(p);
+            f.value(m, &l, p)
+        }))
     }
 
     /// The values at many points (an `(N, 3)` array), NaN where none.
@@ -397,5 +489,14 @@ impl Field {
             s.hi,
             if s.log { ", log" } else { "" }
         )
+    }
+}
+
+fn parse_hex(s: &str, what: &str) -> PyResult<[u8; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    let byte = |k: usize| h.get(k..k + 2).and_then(|x| u8::from_str_radix(x, 16).ok());
+    match (h.len(), byte(0), byte(2), byte(4)) {
+        (6, Some(r), Some(g), Some(b)) => Ok([r, g, b]),
+        _ => Err(invalid(format!("{what}: expected #rrggbb, got `{s}`"))),
     }
 }

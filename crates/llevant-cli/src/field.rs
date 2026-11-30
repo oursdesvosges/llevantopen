@@ -186,6 +186,16 @@ impl FieldArgs {
         let Some(path) = &self.field else {
             return Ok(None);
         };
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("h5") || e.eq_ignore_ascii_case("hdf5"))
+        {
+            return Err(
+                "--field: OpenMC HDF5 statepoints (.h5) require Python/h5py (`llevant.Field.read` / `read_openmc_tally`) or the Web Studio"
+                    .into(),
+            );
+        }
         let ctx = |e: llevant::Error| format!("--field: {e}");
         let mut choice = field::TallyChoice {
             tally: self.tally,

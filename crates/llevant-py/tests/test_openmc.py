@@ -710,3 +710,26 @@ def test_from_openmc_objects_and_group_masses(tmp_path: Path):
         df_pl = vols.to_polars("material")
         assert "mass_g" in df_pl.columns and "mass_sigma_g" in df_pl.columns
 
+
+def test_from_openmc_geometry_preserves_materials():
+    """Passing an openmc.Geometry directly preserves materials.xml densities."""
+    openmc = pytest.importorskip("openmc")
+    openmc.reset_auto_ids()
+
+    tungsten = openmc.Material(1, name="Tungsten")
+    tungsten.add_nuclide("W184", 1.0)
+    tungsten.set_density("g/cm3", 19.25)
+
+    sphere = openmc.Sphere(r=5.0, boundary_type="vacuum")
+    cell = openmc.Cell(1, fill=tungsten, region=-sphere)
+    geom = openmc.Geometry([cell])
+
+    m = llevant.from_openmc(geom)
+    mats_info = {d["material"]: d for d in m.materials()}
+    assert mats_info[1]["density"] == pytest.approx((19.25, 19.25), rel=1e-5)
+    assert any(zaid.startswith("74184") for zaid, _ in m.material(1))
+    by_mat = {g.number: g for g in m.volumes(0.6).by("material")}
+    expected_mass = (4.0 / 3.0) * math.pi * (5.0**3) * 19.25
+    assert by_mat[1].mass is not None
+    assert by_mat[1].mass == pytest.approx(expected_mass, rel=0.05)
+

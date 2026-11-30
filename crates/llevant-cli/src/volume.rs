@@ -90,7 +90,7 @@ impl VolumeArgs {
             }
             let max_probes = max_probes.unwrap_or(llevant::MAX_PROBES);
             let c = cell_volumes(
-                &m, &cells, h, h_min, rel_sigma, abs_sigma, max_probes, &grid,
+                &m, &cells, h, h_min, rel_sigma, abs_sigma, max_probes, &grid, open,
             )?;
             return Ok(match rel_sigma {
                 None => {
@@ -104,7 +104,7 @@ impl VolumeArgs {
             });
         }
         let Some(rel_sigma) = rel_sigma else {
-            let v = volumes(&m, h, &grid)?;
+            let v = volumes(&m, h, &grid, open)?;
             let groups = v.grouped(&m, by.into());
             let by_cell = (matches!(by, GroupBy::Material | GroupBy::Universe)
                 && (mass || format == Format::Json))
@@ -128,7 +128,7 @@ impl VolumeArgs {
             max_probes: max_probes.unwrap_or(grid.probes),
             by: by.into(),
         };
-        let c = converged_volumes(&m, h, &grid, &target)?;
+        let c = converged_volumes(&m, h, &grid, &target, open)?;
         print_volumes(&m, &looks, by, &c.groups, None, Some(&c), mass, format);
         Ok(report_converged(&c, rel_sigma, h_min))
     }
@@ -172,25 +172,31 @@ impl CheckArgs {
             format,
         } = self;
         let m = load(&model, open)?;
-        let v = volumes(&m, h, &grid)?;
+        let v = volumes(&m, h, &grid, open)?;
         let found = check(&m, &v, format, plots.as_deref(), max_plots, px)?;
         Ok(if found { 1 } else { 0 })
     }
 }
 
-fn volumes(m: &Model, h: f64, g: &GridArgs) -> Result<llevant::Volumes, String> {
+fn volumes(m: &Model, h: f64, g: &GridArgs, open: &Open) -> Result<llevant::Volumes, String> {
     if !(h > 0.0 && h.is_finite()) {
         return Err("--h must be positive".into());
     }
-    let grid = grid(m, h, g)?;
-    eprintln!("tracing up to {} lines (h = {h} cm)", grid.line_count());
+    let grid = grid(m, h, g, open)?;
+    open.log(
+        "volume",
+        &format!("tracing up to {} lines (h = {h} cm)", grid.line_count()),
+    );
     let t = Instant::now();
     let v = m.volumes(&grid, None).map_err(err)?;
-    eprintln!("traced in {:.1} s", t.elapsed().as_secs_f64());
+    open.log(
+        "volume",
+        &format!("traced in {:.1} s", t.elapsed().as_secs_f64()),
+    );
     Ok(v)
 }
 
-fn grid(m: &Model, h: f64, g: &GridArgs) -> Result<VolumeGrid, String> {
+fn grid(m: &Model, h: f64, g: &GridArgs, open: &Open) -> Result<VolumeGrid, String> {
     if !(h > 0.0 && h.is_finite()) {
         return Err("--h must be positive".into());
     }
@@ -199,7 +205,7 @@ fn grid(m: &Model, h: f64, g: &GridArgs) -> Result<VolumeGrid, String> {
     }
     Ok(VolumeGrid {
         probes: g.probes,
-        ..VolumeGrid::seeded(region(m, &g.region, Scope::Problem)?, h, g.seed)
+        ..VolumeGrid::seeded(region(m, &g.region, Scope::Problem, open)?, h, g.seed)
     })
 }
 
@@ -208,15 +214,19 @@ fn converged_volumes(
     h: f64,
     g: &GridArgs,
     target: &llevant::VolumeTarget,
+    open: &Open,
 ) -> Result<llevant::Converged, String> {
     if !(target.rel_sigma > 0.0 && target.h_min > 0.0 && target.abs_sigma >= 0.0) {
         return Err("--rel-sigma and --h-min must be positive, --abs-sigma not negative".into());
     }
-    let grid = grid(m, h, g)?;
-    eprintln!(
-        "tracing up to {} lines (h = {h} cm), then refining to sigma / volume <= {}",
-        grid.line_count(),
-        target.rel_sigma
+    let grid = grid(m, h, g, open)?;
+    open.log(
+        "volume",
+        &format!(
+            "tracing up to {} lines (h = {h} cm), then refining to sigma / volume <= {}",
+            grid.line_count(),
+            target.rel_sigma
+        ),
     );
     let t = Instant::now();
     let c = m
@@ -228,7 +238,10 @@ fn converged_volumes(
             None,
         )
         .map_err(err)?;
-    eprintln!("traced in {:.1} s", t.elapsed().as_secs_f64());
+    open.log(
+        "volume",
+        &format!("traced in {:.1} s", t.elapsed().as_secs_f64()),
+    );
     Ok(c)
 }
 
@@ -295,8 +308,9 @@ fn cell_volumes(
     abs_sigma: f64,
     max_probes: usize,
     g: &GridArgs,
+    open: &Open,
 ) -> Result<llevant::Converged, String> {
-    let grid = grid(m, h, g)?;
+    let grid = grid(m, h, g, open)?;
     if !(h_min > 0.0 && h_min <= h && abs_sigma >= 0.0) || rel_sigma.is_some_and(|r| !(r > 0.0)) {
         return Err(
             "--rel-sigma must be positive, --abs-sigma not negative and --h-min in (0, --h]".into(),

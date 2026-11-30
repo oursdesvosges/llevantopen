@@ -51,6 +51,15 @@ impl ViewerApp {
                     s.open = !s.open;
                 }
                 Command::ShowKeys => self.show_keys = true,
+                Command::Theme(preset) => {
+                    self.theme_preset = preset;
+                    self.theme = preset.preference();
+                    theme::apply_preset(ctx, preset);
+                    if let Some(s) = &mut self.settings {
+                        s.set_theme_preset(preset);
+                        s.save();
+                    }
+                }
                 Command::UseTool(name) => self.tools.activate(name),
                 Command::CopyMeshes(ks) => {
                     if let Some(d) = &mut self.doc {

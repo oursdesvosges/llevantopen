@@ -23,6 +23,7 @@ pub fn ui(
     ui: &mut egui::Ui,
     doc: Option<&Document>,
     frame: &Frame,
+    theme: crate::theme::ThemePreset,
     recent: &[std::path::PathBuf],
     out: &mut Vec<Command>,
     rest: impl FnOnce(&mut egui::Ui, &mut Vec<Command>),
@@ -89,14 +90,14 @@ pub fn ui(
             let some = doc.is_some();
             item(
                 ui,
-                icons::with(icons::SAVE, "Export the 3D view (PNG)"),
+                icons::with(icons::SAVE, "Export the 3D view…"),
                 "",
                 some.then_some(Command::Export3d),
                 out,
             );
             item(
                 ui,
-                icons::with(icons::SAVE, "Export the slice (PNG)"),
+                icons::with(icons::SAVE, "Export the slice…"),
                 "",
                 some.then_some(Command::ExportSlice),
                 out,
@@ -238,6 +239,18 @@ pub fn ui(
                         out.push(Edit::Colouring(c).into());
                         ui.close();
                     }
+                }
+            });
+            ui.menu_button(icons::with(icons::EFFECTS, "Theme"), |ui| {
+                for p in crate::theme::ThemePreset::ALL {
+                    ui.horizontal(|ui| {
+                        crate::theme::swatch(ui, p.preview_palette());
+                        let b = egui::Button::selectable(theme == p, p.name());
+                        if ui.add(b).clicked() {
+                            out.push(Command::Theme(p));
+                            ui.close();
+                        }
+                    });
                 }
             });
             item(

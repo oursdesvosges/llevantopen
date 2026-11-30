@@ -61,7 +61,9 @@ fn from_text(
     grid: &str,
 ) -> PyResult<Model> {
     let opts = options(tolerance, world_half_size, grid)?;
-    let m = py.detach(|| llevant::Model::from_text(text, &opts));
+    let m = py
+        .detach(|| llevant::Model::try_from_text(text, &opts))
+        .map_err(convert::err)?;
     Ok(Model::new(m, None, opts).with_text(text.into()))
 }
 

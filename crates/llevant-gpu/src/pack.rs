@@ -594,7 +594,14 @@ impl GpuModel {
             max_steps: 4096,
             max_work: MAX_WORK,
             slice_work: SLICE_WORK,
-            tail_work: TAIL_WORK,
+            // Software Vulkan (Mesa llvmpipe) enforces a per-dispatch 65 535 nested-loop
+            // iteration limit across an 8-wide SIMD wave; keep each slice short enough on
+            // CPU adapters so long rays pause and resume cleanly across slices.
+            tail_work: if gpu.info.device_type == wgpu::DeviceType::Cpu {
+                SLICE_WORK
+            } else {
+                TAIL_WORK
+            },
             capacity: CAPACITY,
         })
     }

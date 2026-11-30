@@ -10,6 +10,13 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Translated OpenMC output plus non-fatal translator warnings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenMcTranslation {
+    pub mcnp: String,
+    pub warnings: Vec<String>,
+}
+
 /// Errors produced when loading or translating an OpenMC XML model.
 #[derive(Debug)]
 pub enum OpenMcError {
@@ -54,7 +61,7 @@ fn utf8_prefix(input: &[u8], max_bytes: usize) -> &str {
 
 /// Returns true if raw bytes look like an OpenMC XML document (`<model>` or `<geometry>`).
 pub fn is_openmc_bytes(input: &[u8]) -> bool {
-    let prefix = utf8_prefix(input, 4096);
+    let prefix = utf8_prefix(input, 65536);
     let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with('<') {
         return false;
@@ -63,13 +70,8 @@ pub fn is_openmc_bytes(input: &[u8]) -> bool {
 }
 
 /// Read an input file (either MCNP or OpenMC XML / directory) and return bytes ready
-/// for `llevant` (`migjorn`).
-///
-/// For non-OpenMC files, this performs a direct `fs::read`.
-/// For OpenMC `.xml` files (or directories containing `model.xml` / `geometry.xml`),
-/// it also discovers a sibling `materials.xml` when present and translates the model
-/// into canonical MCNP bytes.
-pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, OpenMcError> {
+/// for `llevant` (`migjorn`), along with any translator warnings.
+pub fn read_input_with_warnings(path: &Path) -> Result<(Vec<u8>, Vec<String>), OpenMcError> {
     if !is_openmc_path(path) {
         let bytes = fs::read(path).map_err(|source| OpenMcError::Io {
             path: path.to_path_buf(),
@@ -77,10 +79,10 @@ pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, OpenMcError> {
         })?;
         if is_openmc_bytes(&bytes) {
             let text = String::from_utf8_lossy(&bytes);
-            let mcnp = openmc_xml_to_mcnp(&text, None)?;
-            return Ok(mcnp.into_bytes());
+            let out = openmc_xml_to_mcnp_with_warnings(&text, None)?;
+            return Ok((out.mcnp.into_bytes(), out.warnings));
         }
-        return Ok(bytes);
+        return Ok((bytes, Vec::new()));
     }
 
     let (geom_path, mats_path) = if path.is_dir() {
@@ -111,19 +113,38 @@ pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, OpenMcError> {
         None => None,
     };
 
-    let mcnp = openmc_xml_to_mcnp(&geom_text, mats_text.as_deref())?;
-    Ok(mcnp.into_bytes())
+    let out = openmc_xml_to_mcnp_with_warnings(&geom_text, mats_text.as_deref())?;
+    Ok((out.mcnp.into_bytes(), out.warnings))
+}
+
+/// Read an input file (either MCNP or OpenMC XML / directory) and return bytes ready
+/// for `llevant` (`migjorn`).
+///
+/// For non-OpenMC files, this performs a direct `fs::read`.
+/// For OpenMC `.xml` files (or directories containing `model.xml` / `geometry.xml`),
+/// it also discovers a sibling `materials.xml` when present and translates the model
+/// into canonical MCNP bytes.
+pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, OpenMcError> {
+    read_input_with_warnings(path).map(|(b, _)| b)
+}
+
+/// If `input` contains OpenMC XML bytes, translate them to MCNP bytes and return warnings;
+/// otherwise borrow `input` untouched with zero allocation.
+pub fn maybe_translate_bytes_with_warnings(
+    input: &[u8],
+) -> Result<(Cow<'_, [u8]>, Vec<String>), OpenMcError> {
+    if !is_openmc_bytes(input) {
+        return Ok((Cow::Borrowed(input), Vec::new()));
+    }
+    let text = String::from_utf8_lossy(input);
+    let out = openmc_xml_to_mcnp_with_warnings(&text, None)?;
+    Ok((Cow::Owned(out.mcnp.into_bytes()), out.warnings))
 }
 
 /// If `input` contains OpenMC XML bytes, translate them to MCNP bytes; otherwise
 /// borrow `input` untouched with zero allocation.
 pub fn maybe_translate_bytes(input: &[u8]) -> Result<Cow<'_, [u8]>, OpenMcError> {
-    if !is_openmc_bytes(input) {
-        return Ok(Cow::Borrowed(input));
-    }
-    let text = String::from_utf8_lossy(input);
-    let mcnp = openmc_xml_to_mcnp(&text, None)?;
-    Ok(Cow::Owned(mcnp.into_bytes()))
+    maybe_translate_bytes_with_warnings(input).map(|(b, _)| b)
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +188,17 @@ fn unescape_xml(s: &str) -> Cow<'_, str> {
     )
 }
 
+fn line_at(src: &str, pos: usize) -> usize {
+    1 + src[..pos.min(src.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+}
+
+fn parse_err(src: &str, pos: usize, msg: impl fmt::Display) -> OpenMcError {
+    OpenMcError::Parse(format!("line {}: {msg}", line_at(src, pos)))
+}
+
 /// Parse an OpenMC XML document into a tree of root [`XmlNode`] elements.
 fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
     let bytes = src.as_bytes();
@@ -198,7 +230,7 @@ fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
                 pos += 4 + end + 3;
                 continue;
             } else {
-                return Err(OpenMcError::Parse("unterminated XML comment".into()));
+                return Err(parse_err(src, pos, "unterminated XML comment"));
             }
         }
         if src[pos..].starts_with("<?") {
@@ -206,8 +238,10 @@ fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
                 pos += 2 + end + 2;
                 continue;
             } else {
-                return Err(OpenMcError::Parse(
-                    "unterminated XML processing instruction".into(),
+                return Err(parse_err(
+                    src,
+                    pos,
+                    "unterminated XML processing instruction",
                 ));
             }
         }
@@ -219,7 +253,7 @@ fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
                 pos += 9 + end + 3;
                 continue;
             } else {
-                return Err(OpenMcError::Parse("unterminated CDATA section".into()));
+                return Err(parse_err(src, pos, "unterminated CDATA section"));
             }
         }
         if src[pos..].starts_with("<!") {
@@ -233,19 +267,24 @@ fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
 
         // Closing tag: </tag>
         if src[pos..].starts_with("</") {
+            let tag_pos = pos;
             pos += 2;
             let end = src[pos..]
                 .find('>')
-                .ok_or_else(|| OpenMcError::Parse("unterminated closing XML tag".into()))?;
+                .ok_or_else(|| parse_err(src, tag_pos, "unterminated closing XML tag"))?;
             let close_name = src[pos..pos + end].trim();
             pos += end + 1;
 
             if let Some(finished) = stack.pop() {
                 if finished.tag != close_name {
-                    return Err(OpenMcError::Parse(format!(
-                        "mismatched closing tag </{close_name}> for <{}>",
-                        finished.tag
-                    )));
+                    return Err(parse_err(
+                        src,
+                        tag_pos,
+                        format!(
+                            "mismatched closing tag </{close_name}> for <{}>",
+                            finished.tag
+                        ),
+                    ));
                 }
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(finished);
@@ -257,6 +296,7 @@ fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
         }
 
         // Opening or self-closing tag: <tag attr="val" ... />
+        let tag_open_pos = pos;
         pos += 1; // skip '<'
         let tag_start = pos;
         while pos < len && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
@@ -271,7 +311,11 @@ fn parse_xml_nodes(src: &str) -> Result<Vec<XmlNode>, OpenMcError> {
                 pos += 1;
             }
             if pos >= len {
-                return Err(OpenMcError::Parse(format!("unterminated tag <{tag_name}>")));
+                return Err(parse_err(
+                    src,
+                    tag_open_pos,
+                    format!("unterminated tag <{tag_name}>"),
+                ));
             }
             if bytes[pos] == b'>' {
                 pos += 1;
@@ -421,6 +465,10 @@ struct OpenMcMaterial {
     mcnp_density: f64,
     /// Pairs of (ZAID string like "26056", signed fraction: +ao or -wo).
     nuclides: Vec<(String, f64)>,
+    /// Thermal scattering S(alpha, beta) table names (`<sab name="...">`).
+    sab: Vec<String>,
+    /// Optional material temperature attribute/child (`temperature` in K).
+    temperature: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -507,9 +555,11 @@ fn element_z(sym: &str) -> Option<u32> {
 }
 
 /// Convert an OpenMC nuclide name (e.g. `Li6`, `Fe56`, `C0`, `U235`, `Am242_m1`) or
-/// element symbol (`W`, `Fe`) into an MCNP integer ZAID string (e.g. `3006`, `26056`, `6000`).
+/// element symbol (`W`, `Fe`) into an MCNP integer ZAID string (e.g. `3006`, `26056`, `6000`, `95642`).
 pub fn openmc_nuclide_to_zaid(name: &str) -> Option<String> {
-    let base = name.split('_').next().unwrap_or(name).trim();
+    let mut parts = name.trim().split('_');
+    let base = parts.next().unwrap_or("");
+    let meta = parts.next().map(str::to_ascii_lowercase);
     let split_idx = base
         .find(|c: char| c.is_ascii_digit())
         .unwrap_or(base.len());
@@ -520,7 +570,12 @@ pub fn openmc_nuclide_to_zaid(name: &str) -> Option<String> {
     } else {
         0
     };
-    Some(format!("{}", z * 1000 + a))
+    let meta_offset = match meta.as_deref() {
+        Some("m1") if a > 0 && a + 400 < 1000 => 400,
+        Some("m2") if a > 0 && a + 500 < 1000 => 500,
+        _ => 0,
+    };
+    Some(format!("{}", z * 1000 + a + meta_offset))
 }
 
 /// Parse `<material>` nodes into `OpenMcMaterial` structs.
@@ -537,9 +592,30 @@ fn parse_materials(nodes: &[XmlNode]) -> Result<BTreeMap<i64, OpenMcMaterial>, O
         let name = mnode.attr("name").unwrap_or("").replace(['\n', '\r'], " ");
 
         let mut nuclides: Vec<(String, f64)> = Vec::new();
+        let mut sab: Vec<String> = Vec::new();
+        let mut temperature = mnode
+            .attr("temperature")
+            .or_else(|| mnode.child_text("temperature"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let mut ao_sum = 0.0_f64;
+        let mut wo_sum = 0.0_f64;
 
         for ch in &mnode.children {
+            if ch.tag == "sab" {
+                if let Some(sname) = ch.attr("name").map(str::trim).filter(|s| !s.is_empty()) {
+                    sab.push(sname.to_owned());
+                }
+                continue;
+            }
+            if ch.tag == "temperature" && temperature.is_none() {
+                let t = ch.text.trim();
+                if !t.is_empty() {
+                    temperature = Some(t.to_owned());
+                }
+                continue;
+            }
             if ch.tag == "nuclide" || ch.tag == "element" {
                 let Some(nname) = ch.attr("name") else {
                     continue;
@@ -557,6 +633,7 @@ fn parse_materials(nodes: &[XmlNode]) -> Result<BTreeMap<i64, OpenMcMaterial>, O
                 } else if let Some(wo_s) = ch.attr("wo") {
                     if let Ok(wo) = wo_s.parse::<f64>() {
                         if wo > 0.0 {
+                            wo_sum += wo;
                             nuclides.push((zaid, -wo));
                         }
                     }
@@ -580,6 +657,8 @@ fn parse_materials(nodes: &[XmlNode]) -> Result<BTreeMap<i64, OpenMcMaterial>, O
                 "sum" => {
                     if ao_sum > 0.0 {
                         ao_sum
+                    } else if wo_sum > 0.0 {
+                        -wo_sum
                     } else {
                         -1.0
                     }
@@ -605,6 +684,8 @@ fn parse_materials(nodes: &[XmlNode]) -> Result<BTreeMap<i64, OpenMcMaterial>, O
                 name,
                 mcnp_density,
                 nuclides,
+                sab,
+                temperature,
             },
         );
     }
@@ -907,12 +988,13 @@ fn fmt_num(v: f64) -> String {
 }
 
 /// Translate OpenMC XML text (`model.xml` or `geometry.xml` + optional `materials.xml`)
-/// into a canonical MCNP input deck ready for `llevant`.
-pub fn openmc_xml_to_mcnp(
+/// into a canonical MCNP input deck ready for `llevant`, returning both MCNP text and warnings.
+pub fn openmc_xml_to_mcnp_with_warnings(
     geometry_or_model_xml: &str,
     materials_xml: Option<&str>,
-) -> Result<String, OpenMcError> {
+) -> Result<OpenMcTranslation, OpenMcError> {
     let geom_roots = parse_xml_nodes(geometry_or_model_xml)?;
+    let mut warnings: Vec<String> = Vec::new();
     let mut mat_containers = Vec::new();
     collect_elements(&geom_roots, "materials", &mut mat_containers);
     let mut materials = if !mat_containers.is_empty() {
@@ -933,6 +1015,23 @@ pub fn openmc_xml_to_mcnp(
         }
     }
 
+    for mat in materials.values() {
+        if !mat.sab.is_empty() {
+            warnings.push(format!(
+                "OpenMC material {} uses thermal scattering S(a,b) `{}` (emitted as MT{})",
+                mat.id,
+                mat.sab.join(" "),
+                mat.id
+            ));
+        }
+        if let Some(temp) = &mat.temperature {
+            warnings.push(format!(
+                "OpenMC material {} specifies temperature ({temp} K); MCNP material card ignores cross-section temperature",
+                mat.id
+            ));
+        }
+    }
+
     let mut geom_containers = Vec::new();
     collect_elements(&geom_roots, "geometry", &mut geom_containers);
     let geom_scope: Vec<XmlNode> = if geom_containers.is_empty() {
@@ -940,6 +1039,15 @@ pub fn openmc_xml_to_mcnp(
     } else {
         geom_containers.into_iter().cloned().collect()
     };
+
+    let mut dagmc_universes = Vec::new();
+    collect_elements(&geom_scope, "dagmc_universe", &mut dagmc_universes);
+    if !dagmc_universes.is_empty() {
+        let uid = dagmc_universes[0].attr("id").unwrap_or("?");
+        return Err(OpenMcError::Parse(format!(
+            "unsupported OpenMC <dagmc_universe id=\"{uid}\">: DAGMC faceted CAD meshes require native h5m loading rather than CSG translation"
+        )));
+    }
 
     // Parse surfaces
     let mut raw_surfs = Vec::new();
@@ -1162,11 +1270,13 @@ pub fn openmc_xml_to_mcnp(
                 if toks.len() > 1 {
                     let distinct: BTreeSet<Option<i64>> = parsed.iter().copied().collect();
                     let first_lbl = first.map_or_else(|| "void".to_string(), |m| m.to_string());
-                    dist_warnings.push(format!(
-                        "c WARNING: OpenMC cell {id} has distributed materials ({} instances, {} distinct); MCNP cell uses first material {first_lbl}\n",
+                    let plain_msg = format!(
+                        "OpenMC cell {id} has distributed materials ({} instances, {} distinct); MCNP cell uses first material {first_lbl}",
                         parsed.len(),
                         distinct.len()
-                    ));
+                    );
+                    warnings.push(plain_msg.clone());
+                    dist_warnings.push(format!("c WARNING: {plain_msg}\n"));
                     let note = format!("distributed materials: {}", toks.join(" "));
                     if name.is_empty() {
                         name = note;
@@ -1203,6 +1313,16 @@ pub fn openmc_xml_to_mcnp(
             Some(rs) => Some(parse_f64_list(rs)?),
             None => None,
         };
+        if let Some(temp) = cnode
+            .attr("temperature")
+            .or_else(|| cnode.child_text("temperature"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            warnings.push(format!(
+                "OpenMC cell {id} specifies temperature ({temp} K); MCNP cell geometry does not carry thermal cross-section temperature unless mapped"
+            ));
+        }
 
         max_cell_id = max_cell_id.max(id);
         all_cell_universes.insert(universe);
@@ -1328,8 +1448,16 @@ pub fn openmc_xml_to_mcnp(
             region_toks.push(format!("{sz_lo}"));
         }
 
-        // Convert OpenMC lattice ordering (z ascending, y DESCENDING, x ascending)
-        // to MCNP Fortran ordering (i=x fastest, j=y middle, k=z slowest)
+        // Validate lattice dimensions before converting OpenMC ordering
+        // (z ascending, y DESCENDING, x ascending) to MCNP Fortran ordering.
+        if lat.universes.len() != nx * ny * nz {
+            return Err(OpenMcError::Parse(format!(
+                "RectLattice {} defines {} universes, expected {} ({nx}x{ny}x{nz})",
+                lat.id,
+                lat.universes.len(),
+                nx * ny * nz
+            )));
+        }
         let mut fill_vals: Vec<String> = Vec::with_capacity(nx * ny * nz);
         for iz in 0..nz {
             for iy in 0..ny {
@@ -1692,7 +1820,12 @@ pub fn openmc_xml_to_mcnp(
         };
 
         let mut stoks = Vec::with_capacity(2 + params.len());
-        stoks.push(surf.id.to_string());
+        let bnd_prefix = match surf.boundary.as_str() {
+            "reflective" => "*",
+            "white" => "+",
+            _ => "",
+        };
+        stoks.push(format!("{bnd_prefix}{}", surf.id));
         stoks.push(mnemonic.to_string());
         for c in params {
             stoks.push(fmt_num(c));
@@ -1742,9 +1875,24 @@ pub fn openmc_xml_to_mcnp(
         }
         let comment = (!mat.name.is_empty()).then_some(mat.name.as_str());
         write_wrapped_mcnp_card(&mut mcnp, &mtoks, comment);
+        if !mat.sab.is_empty() {
+            let mut stoks = Vec::with_capacity(1 + mat.sab.len());
+            stoks.push(format!("mt{}", mat.id));
+            stoks.extend(mat.sab.iter().cloned());
+            write_wrapped_mcnp_card(&mut mcnp, &stoks, None);
+        }
     }
 
-    Ok(mcnp)
+    Ok(OpenMcTranslation { mcnp, warnings })
+}
+
+/// Translate OpenMC XML text (`model.xml` or `geometry.xml` + optional `materials.xml`)
+/// into a canonical MCNP input deck ready for `llevant`.
+pub fn openmc_xml_to_mcnp(
+    geometry_or_model_xml: &str,
+    materials_xml: Option<&str>,
+) -> Result<String, OpenMcError> {
+    openmc_xml_to_mcnp_with_warnings(geometry_or_model_xml, materials_xml).map(|t| t.mcnp)
 }
 
 /// Parse `<plot>` definitions from an OpenMC `plots.xml` or `model.xml` document.
@@ -1914,7 +2062,7 @@ mod tests {
         assert_eq!(openmc_nuclide_to_zaid("C0").as_deref(), Some("6000"));
         assert_eq!(openmc_nuclide_to_zaid("W184").as_deref(), Some("74184"));
         assert_eq!(openmc_nuclide_to_zaid("U235").as_deref(), Some("92235"));
-        assert_eq!(openmc_nuclide_to_zaid("Am242_m1").as_deref(), Some("95242"));
+        assert_eq!(openmc_nuclide_to_zaid("Am242_m1").as_deref(), Some("95642"));
         assert_eq!(openmc_nuclide_to_zaid("Cu").as_deref(), Some("29000"));
     }
 
@@ -2179,5 +2327,103 @@ mod tests {
         assert_eq!(plots[0].width, [20.0, 20.0]);
         assert_eq!(plots[0].pixels, [400, 400]);
         assert!(plots[0].show_overlaps);
+    }
+
+    #[test]
+    fn handles_metastables_wo_sum_and_rect_lattice_bounds() {
+        assert_eq!(openmc_nuclide_to_zaid("Am242_m1").as_deref(), Some("95642"));
+        assert_eq!(openmc_nuclide_to_zaid("Am242_m2").as_deref(), Some("95742"));
+        assert_eq!(openmc_nuclide_to_zaid("U235").as_deref(), Some("92235"));
+
+        let wo_xml = r#"<model>
+  <materials>
+    <material id="1"><density units="sum"/><nuclide wo="5.0" name="U235"/><nuclide wo="14.25" name="W184"/></material>
+  </materials>
+  <geometry>
+    <surface id="1" type="sphere" coeffs="0 0 0 2" boundary="vacuum"/>
+    <cell id="1" material="1" region="-1"/>
+  </geometry>
+</model>"#;
+        let mcnp = openmc_xml_to_mcnp(wo_xml, None).unwrap();
+        assert!(mcnp.contains("1 1 -19.25 -1 imp:n=1"), "{mcnp}");
+
+        let bad_lat = r#"<model>
+  <materials><material id="1"><density units="g/cm3" value="1.0"/><nuclide ao="1.0" name="H1"/></material></materials>
+  <geometry>
+    <surface id="1" type="sphere" coeffs="0 0 0 10" boundary="vacuum"/>
+    <cell id="1" fill="10" region="-1"/>
+    <cell id="2" material="1" universe="2"/>
+    <lattice id="10"><dimension>2 2</dimension><lower_left>-2 -2</lower_left><pitch>2 2</pitch><universes>2 2 2</universes></lattice>
+  </geometry>
+</model>"#;
+        let err = openmc_xml_to_mcnp(bad_lat, None).unwrap_err().to_string();
+        assert!(err.contains("defines 3 universes, expected 4"), "{err}");
+    }
+
+    #[test]
+    fn phase2b_sniff_lines_boundaries_warnings_and_dagmc_error() {
+        // 64 KiB sniff window detects XML past 4 KiB of comments
+        let mut padded = "<!-- ".to_owned();
+        padded.push_str(&"x".repeat(6000));
+        padded.push_str(" --><model><geometry/></model>");
+        assert!(is_openmc_bytes(padded.as_bytes()));
+
+        // XML parse errors report 1-based line numbers
+        let bad_xml = "<model>\n  <geometry>\n  </wrong>\n</model>";
+        let parse_err = openmc_xml_to_mcnp(bad_xml, None).unwrap_err().to_string();
+        assert!(parse_err.contains("line 3:"), "{parse_err}");
+
+        // Reflective (*), white (+), <sab>, <temperature>, distributed materials warnings
+        let rich = r#"<model>
+  <materials>
+    <material id="1" temperature="293.6">
+      <density units="g/cm3" value="1.0"/>
+      <nuclide name="H1" ao="2.0"/>
+      <nuclide name="O16" ao="1.0"/>
+      <sab name="c_H_in_H2O"/>
+    </material>
+  </materials>
+  <geometry>
+    <surface id="1" type="x-plane" coeffs="-1.0" boundary="reflective"/>
+    <surface id="2" type="x-plane" coeffs="1.0" boundary="white"/>
+    <surface id="3" type="y-plane" coeffs="-1.0" boundary="vacuum"/>
+    <surface id="4" type="y-plane" coeffs="1.0" boundary="vacuum"/>
+    <surface id="5" type="z-plane" coeffs="-1.0" boundary="vacuum"/>
+    <surface id="6" type="z-plane" coeffs="1.0" boundary="vacuum"/>
+    <cell id="1" material="1 1" temperature="300.0" region="1 -2 3 -4 5 -6"/>
+  </geometry>
+</model>"#;
+        let tr = openmc_xml_to_mcnp_with_warnings(rich, None).unwrap();
+        assert!(tr.mcnp.contains("*1 px -1"), "{}", tr.mcnp);
+        assert!(tr.mcnp.contains("+2 px 1"), "{}", tr.mcnp);
+        assert!(tr.mcnp.contains("mt1 c_H_in_H2O"), "{}", tr.mcnp);
+        assert!(
+            tr.warnings.iter().any(|w| w.contains("S(a,b)")),
+            "{:?}",
+            tr.warnings
+        );
+        assert!(
+            tr.warnings.iter().any(|w| w.contains("temperature")),
+            "{:?}",
+            tr.warnings
+        );
+        assert!(
+            tr.warnings
+                .iter()
+                .any(|w| w.contains("distributed materials")),
+            "{:?}",
+            tr.warnings
+        );
+
+        // <dagmc_universe> returns explicit error
+        let dagmc = r#"<model><geometry>
+          <dagmc_universe id="5" filename="mesh.h5m"/>
+          <surface id="1" type="sphere" coeffs="0 0 0 10" boundary="vacuum"/>
+          <cell id="1" fill="5" region="-1"/>
+        </geometry></model>"#;
+        let derr = openmc_xml_to_mcnp_with_warnings(dagmc, None)
+            .unwrap_err()
+            .to_string();
+        assert!(derr.contains("dagmc_universe"), "{derr}");
     }
 }

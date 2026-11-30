@@ -11,6 +11,13 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Translated TRIPOLI-4 output plus non-fatal translator warnings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TripoliTranslation {
+    pub mcnp: String,
+    pub warnings: Vec<String>,
+}
+
 /// Errors produced when loading or translating a TRIPOLI-4 input deck.
 #[derive(Debug)]
 pub enum TripoliError {
@@ -55,7 +62,7 @@ fn utf8_prefix(input: &[u8], max_bytes: usize) -> &str {
 
 /// Returns `true` if raw input bytes appear to be a TRIPOLI-4 deck.
 pub fn is_tripoli_bytes(input: &[u8]) -> bool {
-    let prefix = utf8_prefix(input, 65_536);
+    let prefix = utf8_prefix(input, 131_072);
     let mut has_geom = false;
     let mut has_t4_kw = false;
     let mut in_block = false;
@@ -114,32 +121,45 @@ pub fn is_tripoli_bytes(input: &[u8]) -> bool {
     false
 }
 
-/// Read an input file (TRIPOLI-4 or MCNP) and return MCNP-compatible bytes.
-///
-/// For non-TRIPOLI-4 inputs, returns raw file bytes (checking content sniffing
-/// as a fallback for `.txt`/extensionless TRIPOLI-4 decks).
-pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, TripoliError> {
+/// Read an input file (TRIPOLI-4 or MCNP) and return MCNP-compatible bytes plus warnings.
+pub fn read_input_with_warnings(path: &Path) -> Result<(Vec<u8>, Vec<String>), TripoliError> {
     let bytes = fs::read(path).map_err(|source| TripoliError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     if is_tripoli_path(path) || is_tripoli_bytes(&bytes) {
         let text = String::from_utf8_lossy(&bytes);
-        let mcnp = tripoli_to_mcnp(&text)?;
-        return Ok(mcnp.into_bytes());
+        let out = tripoli_to_mcnp_with_warnings(&text)?;
+        return Ok((out.mcnp.into_bytes(), out.warnings));
     }
-    Ok(bytes)
+    Ok((bytes, Vec::new()))
+}
+
+/// Read an input file (TRIPOLI-4 or MCNP) and return MCNP-compatible bytes.
+///
+/// For non-TRIPOLI-4 inputs, returns raw file bytes (checking content sniffing
+/// as a fallback for `.txt`/extensionless TRIPOLI-4 decks).
+pub fn read_input_bytes(path: &Path) -> Result<Vec<u8>, TripoliError> {
+    read_input_with_warnings(path).map(|(b, _)| b)
+}
+
+/// If `input` contains a TRIPOLI-4 deck, translate it into canonical MCNP bytes and warnings;
+/// otherwise borrow `input` untouched with zero allocation.
+pub fn maybe_translate_bytes_with_warnings(
+    input: &[u8],
+) -> Result<(Cow<'_, [u8]>, Vec<String>), TripoliError> {
+    if !is_tripoli_bytes(input) {
+        return Ok((Cow::Borrowed(input), Vec::new()));
+    }
+    let text = String::from_utf8_lossy(input);
+    let out = tripoli_to_mcnp_with_warnings(&text)?;
+    Ok((Cow::Owned(out.mcnp.into_bytes()), out.warnings))
 }
 
 /// If `input` contains a TRIPOLI-4 deck, translate it into canonical MCNP bytes;
 /// otherwise borrow `input` untouched with zero allocation.
 pub fn maybe_translate_bytes(input: &[u8]) -> Result<Cow<'_, [u8]>, TripoliError> {
-    if !is_tripoli_bytes(input) {
-        return Ok(Cow::Borrowed(input));
-    }
-    let text = String::from_utf8_lossy(input);
-    let mcnp = tripoli_to_mcnp(&text)?;
-    Ok(Cow::Owned(mcnp.into_bytes()))
+    maybe_translate_bytes_with_warnings(input).map(|(b, _)| b)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +317,7 @@ enum T4VolBody {
     Equa {
         pluses: Vec<i64>,
         minuses: Vec<i64>,
-        ops: Option<(String, Vec<i64>)>, // INTE / UNION
+        ops: Vec<(String, Vec<i64>)>, // INTE / UNION
         vpluses: Vec<i64>,
         vminuses: Vec<i64>,
     },
@@ -464,11 +484,60 @@ fn quadric_from_matrix(p0: [f64; 3], m: [[f64; 3]; 3], c0: f64) -> Vec<f64> {
     vec![a, b, c, d, e, f, g, h, i, j]
 }
 
+fn is_identity_rot(rot: &[[f64; 3]; 3]) -> bool {
+    for (r, row) in rot.iter().enumerate() {
+        for (c, &v) in row.iter().enumerate() {
+            let want = if r == c { 1.0 } else { 0.0 };
+            if (v - want).abs() > 1e-12 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn apply_quadric_transform(
+    qm: [[f64; 3]; 3],
+    bw_loc: [f64; 3],
+    c_loc: f64,
+    tr: &T4Transform,
+    rt: &[[f64; 3]; 3],
+) -> (String, Vec<f64>) {
+    let mul = |mat: &[[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] {
+        [
+            mat[0][0] * v[0] + mat[0][1] * v[1] + mat[0][2] * v[2],
+            mat[1][0] * v[0] + mat[1][1] * v[1] + mat[1][2] * v[2],
+            mat[2][0] * v[0] + mat[2][1] * v[1] + mat[2][2] * v[2],
+        ]
+    };
+    let mut qr = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            qr[i][j] = (0..3).map(|k| qm[i][k] * rt[k][j]).sum();
+        }
+    }
+    let mut qw = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            qw[i][j] = (0..3).map(|k| tr.rot[i][k] * qr[k][j]).sum();
+        }
+    }
+    let rb = mul(&tr.rot, bw_loc);
+    let mut gq = quadric_from_matrix(tr.disp, qw, c_loc);
+    gq[6] += rb[0];
+    gq[7] += rb[1];
+    gq[8] += rb[2];
+    gq[9] -= rb[0] * tr.disp[0] + rb[1] * tr.disp[1] + rb[2] * tr.disp[2];
+    ("gq".to_string(), gq)
+}
+
 /// Apply `p_local = R^T * (p_world - disp)` (or standard T4 transform matrix:
 /// `p_world = disp + R * p_local`) to an MCNP `(mnemonic, params)` surface.
-fn transform_mcnp_surface(mnemonic: &str, params: &[f64], tr: &T4Transform) -> (String, Vec<f64>) {
-    // Convert surface first to either a plane (n·p - d = 0) or general quadric p^T Q p + b·p + c = 0.
-    // p_local = M * p_world + offset, with M = R^T and offset = -R^T * disp (assuming orthonormal R).
+fn transform_mcnp_surface(
+    mnemonic: &str,
+    params: &[f64],
+    tr: &T4Transform,
+) -> Result<(String, Vec<f64>), TripoliError> {
     let rt = [
         [tr.rot[0][0], tr.rot[1][0], tr.rot[2][0]],
         [tr.rot[0][1], tr.rot[1][1], tr.rot[2][1]],
@@ -490,10 +559,9 @@ fn transform_mcnp_surface(mnemonic: &str, params: &[f64], tr: &T4Transform) -> (
                 "pz" => ([0.0, 0.0, 1.0], params[0]),
                 _ => ([params[0], params[1], params[2]], params[3]),
             };
-            // n_loc · (R^T (p - disp)) - d_loc = (R * n_loc) · p - (d_loc + (R * n_loc) · disp)
             let nw = mul(&tr.rot, n_loc);
             let dw = d_loc + nw[0] * tr.disp[0] + nw[1] * tr.disp[1] + nw[2] * tr.disp[2];
-            ("p".to_string(), vec![nw[0], nw[1], nw[2], dw])
+            Ok(("p".to_string(), vec![nw[0], nw[1], nw[2], dw]))
         }
         "s" | "so" => {
             let (c_loc, r) = if mnemonic == "so" {
@@ -503,10 +571,109 @@ fn transform_mcnp_surface(mnemonic: &str, params: &[f64], tr: &T4Transform) -> (
             };
             let rc = mul(&tr.rot, c_loc);
             let cw = [rc[0] + tr.disp[0], rc[1] + tr.disp[1], rc[2] + tr.disp[2]];
-            ("s".to_string(), vec![cw[0], cw[1], cw[2], r])
+            Ok(("s".to_string(), vec![cw[0], cw[1], cw[2], r]))
+        }
+        "cx" | "cy" | "cz" | "c/x" | "c/y" | "c/z" => {
+            let (axis, a, b, r) = match mnemonic {
+                "cx" => (0, 0.0, 0.0, params[0]),
+                "cy" => (1, 0.0, 0.0, params[0]),
+                "cz" => (2, 0.0, 0.0, params[0]),
+                "c/x" => (0, params[0], params[1], params[2]),
+                "c/y" => (1, params[0], params[1], params[2]),
+                _ => (2, params[0], params[1], params[2]),
+            };
+            let (qm, bw_loc, c_loc) = match axis {
+                0 => (
+                    [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    [0.0, -2.0 * a, -2.0 * b],
+                    a * a + b * b - r * r,
+                ),
+                1 => (
+                    [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                    [-2.0 * a, 0.0, -2.0 * b],
+                    a * a + b * b - r * r,
+                ),
+                _ => (
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+                    [-2.0 * a, -2.0 * b, 0.0],
+                    a * a + b * b - r * r,
+                ),
+            };
+            Ok(apply_quadric_transform(qm, bw_loc, c_loc, tr, &rt))
+        }
+        "kx" | "ky" | "kz" | "k/x" | "k/y" | "k/z" => {
+            let (axis, v, t2, has_sheet) = match mnemonic {
+                "kx" => (0, [params[0], 0.0, 0.0], params[1], params.len() > 2),
+                "ky" => (1, [0.0, params[0], 0.0], params[1], params.len() > 2),
+                "kz" => (2, [0.0, 0.0, params[0]], params[1], params.len() > 2),
+                "k/x" => (
+                    0,
+                    [params[0], params[1], params[2]],
+                    params[3],
+                    params.len() > 4,
+                ),
+                "k/y" => (
+                    1,
+                    [params[0], params[1], params[2]],
+                    params[3],
+                    params.len() > 4,
+                ),
+                _ => (
+                    2,
+                    [params[0], params[1], params[2]],
+                    params[3],
+                    params.len() > 4,
+                ),
+            };
+            if is_identity_rot(&tr.rot) {
+                let mut out = vec![v[0] + tr.disp[0], v[1] + tr.disp[1], v[2] + tr.disp[2], t2];
+                if has_sheet {
+                    out.push(*params.last().unwrap());
+                }
+                let out_mnem = match axis {
+                    0 => "k/x",
+                    1 => "k/y",
+                    _ => "k/z",
+                };
+                return Ok((out_mnem.to_string(), out));
+            }
+            if has_sheet {
+                return Err(TripoliError::Parse(
+                    "rotated single-sheet CONE surface is not supported under TRANSFORM".into(),
+                ));
+            }
+            let (qm, bw_loc, c_loc) = match axis {
+                0 => (
+                    [[-t2, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    [2.0 * t2 * v[0], -2.0 * v[1], -2.0 * v[2]],
+                    v[1] * v[1] + v[2] * v[2] - t2 * v[0] * v[0],
+                ),
+                1 => (
+                    [[1.0, 0.0, 0.0], [0.0, -t2, 0.0], [0.0, 0.0, 1.0]],
+                    [-2.0 * v[0], 2.0 * t2 * v[1], -2.0 * v[2]],
+                    v[0] * v[0] + v[2] * v[2] - t2 * v[1] * v[1],
+                ),
+                _ => (
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -t2]],
+                    [-2.0 * v[0], -2.0 * v[1], 2.0 * t2 * v[2]],
+                    v[0] * v[0] + v[1] * v[1] - t2 * v[2] * v[2],
+                ),
+            };
+            Ok(apply_quadric_transform(qm, bw_loc, c_loc, tr, &rt))
+        }
+        "tx" | "ty" | "tz" if params.len() >= 6 => {
+            if !is_identity_rot(&tr.rot) {
+                return Err(TripoliError::Parse(
+                    "rotated TORUS surface is not supported under TRANSFORM".into(),
+                ));
+            }
+            let mut out = params.to_vec();
+            out[0] += tr.disp[0];
+            out[1] += tr.disp[1];
+            out[2] += tr.disp[2];
+            Ok((mnemonic.to_string(), out))
         }
         "gq" if params.len() >= 10 => {
-            // f(q) = q^T Q q + b·q + c where q = R^T (p - disp) = M (p - disp)
             let qm = [
                 [params[0], 0.5 * params[3], 0.5 * params[5]],
                 [0.5 * params[3], params[1], 0.5 * params[4]],
@@ -514,30 +681,11 @@ fn transform_mcnp_surface(mnemonic: &str, params: &[f64], tr: &T4Transform) -> (
             ];
             let bw_loc = [params[6], params[7], params[8]];
             let c_loc = params[9];
-            // New Q_w = R * Q * R^T
-            let mut qr = [[0.0; 3]; 3];
-            for i in 0..3 {
-                for j in 0..3 {
-                    qr[i][j] = (0..3).map(|k| qm[i][k] * rt[k][j]).sum();
-                }
-            }
-            let mut qw = [[0.0; 3]; 3];
-            for i in 0..3 {
-                for j in 0..3 {
-                    qw[i][j] = (0..3).map(|k| tr.rot[i][k] * qr[k][j]).sum();
-                }
-            }
-            // Linear term b_loc · R^T (p - disp) = (R * b_loc) · (p - disp)
-            let rb = mul(&tr.rot, bw_loc);
-            // f(p) = (p - disp)^T qw (p - disp) + rb · (p - disp) + c_loc
-            let mut gq = quadric_from_matrix(tr.disp, qw, c_loc);
-            gq[6] += rb[0];
-            gq[7] += rb[1];
-            gq[8] += rb[2];
-            gq[9] -= rb[0] * tr.disp[0] + rb[1] * tr.disp[1] + rb[2] * tr.disp[2];
-            ("gq".to_string(), gq)
+            Ok(apply_quadric_transform(qm, bw_loc, c_loc, tr, &rt))
         }
-        _ => (mnemonic.to_string(), params.to_vec()),
+        _ => Err(TripoliError::Parse(format!(
+            "TRANSFORM on unsupported surface `{mnemonic}`"
+        ))),
     }
 }
 
@@ -767,7 +915,7 @@ fn build_raw_volume_expr(
             for &s in minuses {
                 parts.push(format!("-{s}"));
             }
-            if let Some((op_kind, sub_vols)) = ops {
+            for (op_kind, sub_vols) in ops {
                 let mut sub_parts = Vec::with_capacity(sub_vols.len());
                 for &sv in sub_vols {
                     sub_parts.push(build_raw_volume_expr(
@@ -825,14 +973,229 @@ fn complement_region_term(raw_expr: &str) -> Option<String> {
 // Main Translator
 // ---------------------------------------------------------------------------
 
-/// Translate a TRIPOLI-4 input deck into canonical MCNP input text ready for `llevant`.
-pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
+/// Compute a finite bounding box across resolved MCNP surface cards when possible,
+/// returning `([xmin, xmax, ymin, ymax, zmin, zmax], is_exact_box)`.
+fn infer_outer_envelope(
+    mcnp_surfaces: &[(i64, String, Vec<f64>, Option<String>)],
+    extra_surfaces: &[(i64, String, Vec<f64>)],
+) -> Option<([f64; 6], bool)> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut px_range = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut py_range = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut pz_range = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut rpp_boxes: Vec<[f64; 6]> = Vec::new();
+
+    #[inline]
+    fn expand_axis(lo: &mut [f64; 3], hi: &mut [f64; 3], axis: usize, a: f64, b: f64) {
+        lo[axis] = lo[axis].min(a.min(b));
+        hi[axis] = hi[axis].max(a.max(b));
+    }
+
+    for (_, mnem, params, _) in mcnp_surfaces {
+        match mnem.as_str() {
+            "px" if !params.is_empty() => {
+                px_range.0 = px_range.0.min(params[0]);
+                px_range.1 = px_range.1.max(params[0]);
+                expand_axis(&mut lo, &mut hi, 0, params[0], params[0]);
+            }
+            "py" if !params.is_empty() => {
+                py_range.0 = py_range.0.min(params[0]);
+                py_range.1 = py_range.1.max(params[0]);
+                expand_axis(&mut lo, &mut hi, 1, params[0], params[0]);
+            }
+            "pz" if !params.is_empty() => {
+                pz_range.0 = pz_range.0.min(params[0]);
+                pz_range.1 = pz_range.1.max(params[0]);
+                expand_axis(&mut lo, &mut hi, 2, params[0], params[0]);
+            }
+            "p" if params.len() == 4 => {
+                let (a, b, c, d) = (params[0], params[1], params[2], params[3]);
+                if b.abs() < 1e-12 && c.abs() < 1e-12 && a.abs() > 1e-12 {
+                    let x = d / a;
+                    px_range.0 = px_range.0.min(x);
+                    px_range.1 = px_range.1.max(x);
+                    expand_axis(&mut lo, &mut hi, 0, x, x);
+                } else if a.abs() < 1e-12 && c.abs() < 1e-12 && b.abs() > 1e-12 {
+                    let y = d / b;
+                    py_range.0 = py_range.0.min(y);
+                    py_range.1 = py_range.1.max(y);
+                    expand_axis(&mut lo, &mut hi, 1, y, y);
+                } else if a.abs() < 1e-12 && b.abs() < 1e-12 && c.abs() > 1e-12 {
+                    let z = d / c;
+                    pz_range.0 = pz_range.0.min(z);
+                    pz_range.1 = pz_range.1.max(z);
+                    expand_axis(&mut lo, &mut hi, 2, z, z);
+                }
+            }
+            "s" if params.len() == 4 => {
+                let (cx, cy, cz, r) = (params[0], params[1], params[2], params[3].abs());
+                expand_axis(&mut lo, &mut hi, 0, cx - r, cx + r);
+                expand_axis(&mut lo, &mut hi, 1, cy - r, cy + r);
+                expand_axis(&mut lo, &mut hi, 2, cz - r, cz + r);
+            }
+            "so" if !params.is_empty() => {
+                let r = params[0].abs();
+                expand_axis(&mut lo, &mut hi, 0, -r, r);
+                expand_axis(&mut lo, &mut hi, 1, -r, r);
+                expand_axis(&mut lo, &mut hi, 2, -r, r);
+            }
+            "c/x" if params.len() == 3 => {
+                let (cy, cz, r) = (params[0], params[1], params[2].abs());
+                expand_axis(&mut lo, &mut hi, 1, cy - r, cy + r);
+                expand_axis(&mut lo, &mut hi, 2, cz - r, cz + r);
+            }
+            "c/y" if params.len() == 3 => {
+                let (cx, cz, r) = (params[0], params[1], params[2].abs());
+                expand_axis(&mut lo, &mut hi, 0, cx - r, cx + r);
+                expand_axis(&mut lo, &mut hi, 2, cz - r, cz + r);
+            }
+            "c/z" if params.len() == 3 => {
+                let (cx, cy, r) = (params[0], params[1], params[2].abs());
+                expand_axis(&mut lo, &mut hi, 0, cx - r, cx + r);
+                expand_axis(&mut lo, &mut hi, 1, cy - r, cy + r);
+            }
+            "cx" if !params.is_empty() => {
+                let r = params[0].abs();
+                expand_axis(&mut lo, &mut hi, 1, -r, r);
+                expand_axis(&mut lo, &mut hi, 2, -r, r);
+            }
+            "cy" if !params.is_empty() => {
+                let r = params[0].abs();
+                expand_axis(&mut lo, &mut hi, 0, -r, r);
+                expand_axis(&mut lo, &mut hi, 2, -r, r);
+            }
+            "cz" if !params.is_empty() => {
+                let r = params[0].abs();
+                expand_axis(&mut lo, &mut hi, 0, -r, r);
+                expand_axis(&mut lo, &mut hi, 1, -r, r);
+            }
+            _ => {}
+        }
+    }
+
+    for (_, mnem, params) in extra_surfaces {
+        match mnem.as_str() {
+            "rpp" if params.len() == 6 => {
+                let b = [
+                    params[0].min(params[1]),
+                    params[0].max(params[1]),
+                    params[2].min(params[3]),
+                    params[2].max(params[3]),
+                    params[4].min(params[5]),
+                    params[4].max(params[5]),
+                ];
+                expand_axis(&mut lo, &mut hi, 0, b[0], b[1]);
+                expand_axis(&mut lo, &mut hi, 1, b[2], b[3]);
+                expand_axis(&mut lo, &mut hi, 2, b[4], b[5]);
+                rpp_boxes.push(b);
+            }
+            "s" if params.len() == 4 => {
+                let (cx, cy, cz, r) = (params[0], params[1], params[2], params[3].abs());
+                expand_axis(&mut lo, &mut hi, 0, cx - r, cx + r);
+                expand_axis(&mut lo, &mut hi, 1, cy - r, cy + r);
+                expand_axis(&mut lo, &mut hi, 2, cz - r, cz + r);
+            }
+            "rcc" if params.len() == 7 => {
+                let (vx, vy, vz, hx, hy, hz, r) = (
+                    params[0],
+                    params[1],
+                    params[2],
+                    params[3],
+                    params[4],
+                    params[5],
+                    params[6].abs(),
+                );
+                expand_axis(
+                    &mut lo,
+                    &mut hi,
+                    0,
+                    vx.min(vx + hx) - r,
+                    vx.max(vx + hx) + r,
+                );
+                expand_axis(
+                    &mut lo,
+                    &mut hi,
+                    1,
+                    vy.min(vy + hy) - r,
+                    vy.max(vy + hy) + r,
+                );
+                expand_axis(
+                    &mut lo,
+                    &mut hi,
+                    2,
+                    vz.min(vz + hz) - r,
+                    vz.max(vz + hz) + r,
+                );
+            }
+            "rhp" if params.len() >= 9 => {
+                let (vx, vy, vz, hx, hy, hz) = (
+                    params[0], params[1], params[2], params[3], params[4], params[5],
+                );
+                let rad = (params[6] * params[6] + params[7] * params[7] + params[8] * params[8])
+                    .sqrt()
+                    * 1.2;
+                expand_axis(
+                    &mut lo,
+                    &mut hi,
+                    0,
+                    vx.min(vx + hx) - rad,
+                    vx.max(vx + hx) + rad,
+                );
+                expand_axis(
+                    &mut lo,
+                    &mut hi,
+                    1,
+                    vy.min(vy + hy) - rad,
+                    vy.max(vy + hy) + rad,
+                );
+                expand_axis(
+                    &mut lo,
+                    &mut hi,
+                    2,
+                    vz.min(vz + hz) - rad,
+                    vz.max(vz + hz) + rad,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if !(0..3).all(|k| lo[k].is_finite() && hi[k].is_finite() && hi[k] > lo[k]) {
+        return None;
+    }
+
+    let eps = 1e-9;
+    let covered_by_planes = px_range.0 <= lo[0] + eps
+        && px_range.1 >= hi[0] - eps
+        && py_range.0 <= lo[1] + eps
+        && py_range.1 >= hi[1] - eps
+        && pz_range.0 <= lo[2] + eps
+        && pz_range.1 >= hi[2] - eps;
+    let covered_by_rpp = rpp_boxes.iter().any(|b| {
+        b[0] <= lo[0] + eps
+            && b[1] >= hi[0] - eps
+            && b[2] <= lo[1] + eps
+            && b[3] >= hi[1] - eps
+            && b[4] <= lo[2] + eps
+            && b[5] >= hi[2] - eps
+    });
+
+    Some((
+        [lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]],
+        covered_by_planes || covered_by_rpp,
+    ))
+}
+
+/// Translate a TRIPOLI-4 input deck into canonical MCNP input text and warnings.
+pub fn tripoli_to_mcnp_with_warnings(src: &str) -> Result<TripoliTranslation, TripoliError> {
     let ct = tokenize_with_comments(src);
     let toks = &ct.tokens;
     let comments = &ct.line_comments;
     if toks.is_empty() {
         return Err(TripoliError::Parse("empty TRIPOLI-4 input".into()));
     }
+    let mut warnings: Vec<String> = Vec::new();
 
     let mut transforms: BTreeMap<i64, T4Transform> = BTreeMap::new();
     let mut surfaces: BTreeMap<i64, T4Surface> = BTreeMap::new();
@@ -857,18 +1220,24 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
                 let mut twords = Vec::new();
                 while i < toks.len() {
                     let u = toks[i].to_ascii_uppercase();
+                    let next_is_int = toks.get(i + 1).and_then(|t| parse_i64_tok(t)).is_some();
                     if matches!(
                         u.as_str(),
                         "HASH_TABLE"
-                            | "SURF"
-                            | "TYPE"
-                            | "VOLU"
-                            | "TRANSFORM"
+                            | "END_TITLE"
                             | "ENDG"
                             | "END_GEOMETRY"
+                            | "FIN_GEOM"
                             | "GEOMETRY"
                             | "GEOMETRIE"
-                    ) {
+                            | "COMPOSITION"
+                            | "GEOMCOMP"
+                    ) || (next_is_int
+                        && matches!(
+                            u.as_str(),
+                            "SURF" | "TYPE" | "VOLU" | "TRANSFORM" | "TRMATRIX"
+                        ))
+                    {
                         break;
                     }
                     twords.push(toks[i].clone());
@@ -1081,7 +1450,7 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
                     i += 1;
                     let mut pluses = Vec::new();
                     let mut minuses = Vec::new();
-                    let mut ops = None;
+                    let mut ops = Vec::new();
                     let mut vpluses = Vec::new();
                     let mut vminuses = Vec::new();
 
@@ -1109,12 +1478,12 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
                             "INTE" | "INTERSECTION" => {
                                 i += 1;
                                 let list = read_counted_ints(toks, &mut i, "VOLU INTE")?;
-                                ops = Some(("INTE".to_string(), list));
+                                ops.push(("INTE".to_string(), list));
                             }
                             "UNION" => {
                                 i += 1;
                                 let list = read_counted_ints(toks, &mut i, "VOLU UNION")?;
-                                ops = Some(("UNION".to_string(), list));
+                                ops.push(("UNION".to_string(), list));
                             }
                             "VPLUS" => {
                                 i += 1;
@@ -1197,6 +1566,11 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
                                     inline_name = Some(n.clone());
                                     i += 1;
                                 }
+                            }
+                            "RESEA" | "RESEAU" | "REPERE" | "COQUE" | "VOXEL" | "VOXELISATION" => {
+                                return Err(TripoliError::Parse(format!(
+                                    "unsupported TRIPOLI-4 VOLU {vid} construct `{sub}`"
+                                )));
                             }
                             _ => {
                                 i += 1;
@@ -1415,6 +1789,11 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
                     }
                 }
             }
+            "RESEA" | "RESEAU" | "REPERE" | "COQUE" | "VOXEL" | "VOXELISATION" if in_geometry => {
+                return Err(TripoliError::Parse(format!(
+                    "unsupported TRIPOLI-4 geometry construct `{kw}`"
+                )));
+            }
             _ => {
                 if !in_geometry && kw == "END" {
                     i += 1;
@@ -1444,7 +1823,7 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
                         body: T4VolBody::Equa {
                             pluses,
                             minuses,
-                            ops: None,
+                            ops: Vec::new(),
                             vpluses: Vec::new(),
                             vminuses: Vec::new(),
                         },
@@ -1588,6 +1967,27 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
         }
     }
 
+    // Resolve transformed MCNP surfaces upfront so outer bounds can be inferred.
+    let mut mcnp_surfaces: Vec<(i64, String, Vec<f64>, Option<String>)> =
+        Vec::with_capacity(surfaces.len());
+    for surf in surfaces.values() {
+        let (mut mnem, mut params) = convert_t4_surface_params(surf)?;
+        if let Some(tid) = surf.transform_id {
+            if let Some(tr) = transforms.get(&tid) {
+                (mnem, params) = transform_mcnp_surface(&mnem, &params, tr)?;
+            }
+        }
+        let surf_comment: Option<String> =
+            match (surf.comment.as_deref(), boundary_by_surf.get(&surf.id)) {
+                (Some(sc), Some(bk)) => Some(format!("{sc} boundary={bk}")),
+                (Some(sc), None) => Some(sc.to_string()),
+                (None, Some(bk)) => Some(format!("boundary={bk}")),
+                (None, None) => None,
+            };
+        mcnp_surfaces.push((surf.id, mnem, params, surf_comment));
+    }
+    let outer_envelope = infer_outer_envelope(&mcnp_surfaces, &extra_surfaces);
+
     // -----------------------------------------------------------------------
     // Emit MCNP Input
     // -----------------------------------------------------------------------
@@ -1605,10 +2005,9 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
         );
     }
     for (sid, kind) in &missing_boundary_surfs {
-        let _ = writeln!(
-            mcnp,
-            "c WARNING: boundary condition `{kind}` references undefined surface {sid}"
-        );
+        let msg = format!("boundary condition `{kind}` references undefined surface {sid}");
+        warnings.push(format!("TRIPOLI-4: {msg}"));
+        let _ = writeln!(mcnp, "c WARNING: {msg}");
     }
 
     // Block 1: Cells
@@ -1656,8 +2055,9 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
         write_wrapped_mcnp_card(&mut mcnp, &toks, label_comment.as_deref());
     }
 
-    // Exterior graveyard IMP:N=0: exact complement of all emitted non-fictive volumes
-    // so internal ECRASE surfaces can never create false exterior/interior overlaps.
+    // Exterior graveyard IMP:N=0: prefer a bounded outer-envelope RPP box when
+    // exact axis bounds exist (or when many volumes would create O(N^2) complement
+    // expansion); fall back to exact complement only for small unboxed decks.
     let mut graveyard_terms = Vec::new();
     let mut seen_terms = HashSet::new();
     for (&vid, vol) in &volumes {
@@ -1674,37 +2074,49 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
     }
     if !graveyard_terms.is_empty() {
         let grave_id = (max_cell_id + 100).max(99999);
-        let mut gtoks = vec![grave_id.to_string(), "0".to_string()];
-        for term in graveyard_terms {
-            for tok in term.split_whitespace() {
-                gtoks.push(tok.to_string());
+        let use_envelope =
+            outer_envelope.is_some_and(|(_, exact)| exact || graveyard_terms.len() > 8);
+        if use_envelope {
+            let (bounds, exact) = outer_envelope.unwrap();
+            let grave_surf_id = next_surf_id;
+            extra_surfaces.push((grave_surf_id, "rpp".to_string(), bounds.to_vec()));
+            if !exact {
+                warnings.push(
+                    "TRIPOLI-4 exterior graveyard uses bounded RPP outer envelope to avoid quadratic complement bloat"
+                        .to_string(),
+                );
             }
+            let gtoks = vec![
+                grave_id.to_string(),
+                "0".to_string(),
+                grave_surf_id.to_string(),
+                "imp:n=0".to_string(),
+            ];
+            write_wrapped_mcnp_card(
+                &mut mcnp,
+                &gtoks,
+                Some("TRIPOLI-4 outer-envelope graveyard"),
+            );
+        } else {
+            let mut gtoks = vec![grave_id.to_string(), "0".to_string()];
+            for term in graveyard_terms {
+                for tok in term.split_whitespace() {
+                    gtoks.push(tok.to_string());
+                }
+            }
+            gtoks.push("imp:n=0".to_string());
+            write_wrapped_mcnp_card(&mut mcnp, &gtoks, Some("TRIPOLI-4 exterior graveyard"));
         }
-        gtoks.push("imp:n=0".to_string());
-        write_wrapped_mcnp_card(&mut mcnp, &gtoks, Some("TRIPOLI-4 exterior graveyard"));
     }
 
     mcnp.push('\n');
 
     // Block 2: Surfaces
-    for surf in surfaces.values() {
-        let (mut mnem, mut params) = convert_t4_surface_params(surf)?;
-        if let Some(tid) = surf.transform_id {
-            if let Some(tr) = transforms.get(&tid) {
-                (mnem, params) = transform_mcnp_surface(&mnem, &params, tr);
-            }
-        }
-        let mut stoks = vec![surf.id.to_string(), mnem];
+    for (sid, mnem, params, surf_comment) in &mcnp_surfaces {
+        let mut stoks = vec![sid.to_string(), mnem.clone()];
         for c in params {
-            stoks.push(fmt_num(c));
+            stoks.push(fmt_num(*c));
         }
-        let surf_comment: Option<String> =
-            match (surf.comment.as_deref(), boundary_by_surf.get(&surf.id)) {
-                (Some(sc), Some(bk)) => Some(format!("{sc} boundary={bk}")),
-                (Some(sc), None) => Some(sc.to_string()),
-                (None, Some(bk)) => Some(format!("boundary={bk}")),
-                (None, None) => None,
-            };
         write_wrapped_mcnp_card(&mut mcnp, &stoks, surf_comment.as_deref());
     }
     for (sid, mnem, params) in &extra_surfaces {
@@ -1731,7 +2143,12 @@ pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
         write_wrapped_mcnp_card(&mut mcnp, &mtoks, Some(&mat.name));
     }
 
-    Ok(mcnp)
+    Ok(TripoliTranslation { mcnp, warnings })
+}
+
+/// Translate a TRIPOLI-4 input deck into canonical MCNP input text ready for `llevant`.
+pub fn tripoli_to_mcnp(src: &str) -> Result<String, TripoliError> {
+    tripoli_to_mcnp_with_warnings(src).map(|t| t.mcnp)
 }
 
 #[cfg(test)]
@@ -1825,5 +2242,68 @@ END
         );
         assert!(mcnp.contains("$ boundary=REFLECTION"), "{mcnp}");
         assert!(mcnp.contains("$ boundary=VACUUM"), "{mcnp}");
+    }
+
+    #[test]
+    fn transforms_cylinders_cones_tori_and_multi_op_titles() {
+        let t4 = r#"
+TITLE Pipe with TRANSFORM and TYPE keywords
+GEOMETRY
+TRANSFORM 1 MATRIX 10.0 0.0 0.0  1.0 0.0 0.0  0.0 1.0 0.0  0.0 0.0 1.0
+SURF 1 TRANSFORM 1 CYLZ 0.0 0.0 5.0
+SURF 2 TRANSFORM 1 CONEZ 0.0 0.0 0.0 45.0
+SURF 3 TRANSFORM 1 TORUSZ 0.0 0.0 0.0 8.0 2.0
+SURF 4 PLANE 0.0 0.0 1.0 -5.0
+SURF 5 PLANE 0.0 0.0 1.0 5.0
+VOLU 1 EQUA PLUS 1 4 MINUS 1 5 FICTIVE FINV
+VOLU 2 EQUA INTE 1 1 UNION 1 1 FINV
+ENDG
+"#;
+        let mcnp = tripoli_to_mcnp(t4).expect("translate transformed surfaces and multi-op EQUA");
+        assert!(
+            mcnp.starts_with("Pipe with TRANSFORM and TYPE keywords\n"),
+            "{mcnp}"
+        );
+        // Transformed CYLZ (0,0,r=5) shifted by dx=10 -> (x-10)^2 + y^2 - 25 = x^2 + y^2 - 20x + 75
+        assert!(mcnp.contains("1 gq 1 1 0 0 0 0 -20 0 0 75"), "{mcnp}");
+        assert!(mcnp.contains("2 k/z 10 0 0 1"), "{mcnp}");
+        assert!(mcnp.contains("3 tz 10 0 0 8 2 2"), "{mcnp}");
+    }
+
+    #[test]
+    fn phase2b_sniff_envelope_graveyard_and_unsupported_errors() {
+        // 128 KiB sniff window detects GEOMETRY past 70 KiB of leading comments
+        let mut padded = format!("// {}\n", "x".repeat(70_000));
+        padded.push_str("GEOMETRY\n  SURF 1 SPHERE 0 0 0 5\n  VOLU 1 EQUA MINUS 1 1 ENDV\nENDG\n");
+        assert!(is_tripoli_bytes(padded.as_bytes()));
+
+        // Boxed multi-volume deck uses an RPP outer-envelope graveyard without quadratic #(...)
+        let boxed = r#"
+GEOMETRY
+  SURF 1 PLANEX -2
+  SURF 2 PLANEX  2
+  SURF 3 PLANEY -2
+  SURF 4 PLANEY  2
+  SURF 5 PLANEZ -5
+  SURF 6 PLANEZ  5
+  SURF 7 CYLZ 0 0 0.5
+  VOLU 1 EQUA PLUS 3 1 3 5 MINUS 3 2 4 6 ENDV
+  VOLU 2 EQUA PLUS 1 5 MINUS 2 6 7 ECRASE 1 1 ENDV
+ENDG
+"#;
+        let tr = tripoli_to_mcnp_with_warnings(boxed).unwrap();
+        assert!(tr.mcnp.contains("rpp -2 2 -2 2 -5 5"), "{}", tr.mcnp);
+        assert!(
+            !tr.mcnp.contains("99999 0 #("),
+            "should avoid O(N^2) complement graveyard: {}",
+            tr.mcnp
+        );
+
+        // Explicit errors for RESEA, REPERE, COQUE, VOXEL
+        for kw in ["RESEA", "REPERE", "COQUE", "VOXEL"] {
+            let deck = format!("GEOMETRY\n  SURF 1 SPHERE 0 0 0 5\n  {kw} 1\nENDG\n");
+            let err = tripoli_to_mcnp(&deck).unwrap_err().to_string();
+            assert!(err.contains(kw), "{kw}: {err}");
+        }
     }
 }

@@ -628,3 +628,62 @@ def test_no_static_tls():
     # built with local-dynamic TLS (docs/decisions/0009-mimalloc.md).
     DF_STATIC_TLS = 0x10
     assert not _elf_dynamic_flags(llevant._llevant.__file__) & DF_STATIC_TLS
+
+
+def test_from_text_rejects_broken_non_mcnp_inputs():
+    """Malformed XML/TRIPOLI-4/DRAGON5 strings raise ValueError instead of empty MCNP."""
+    with pytest.raises(ValueError):
+        llevant.from_text("<model><broken>")
+    with pytest.raises(ValueError):
+        llevant.from_text("PIN := GEO: :: CARCEL 1 MESHX 0 1 ;")
+
+
+def test_python_cli_render_field_and_gpu_parity(tmp_path):
+    """P1.1: colour=density, ortho, up, multi-clip, wedge, legend, Field styling, and GPU ids."""
+    m = llevant.load(MODELS / "surfaces.i")
+    r_def = m.render(size=(96, 96))
+    r_flat = m.render(size=(96, 96), ao=False, outline=False)
+    assert not np.array_equal(np.asarray(r_def.rgb), np.asarray(r_flat.rgb))
+
+    r_dense = m.render(
+        size=(96, 96),
+        colour="density",
+        ortho=40.0,
+        up=(0.0, 1.0, 0.0),
+        clip=[([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])],
+        wedge=([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 45.0),
+        cut_box=((-50.0, -50.0, -50.0), (50.0, 50.0, 50.0)),
+        see_through_gaps=True,
+        legend=True,
+    )
+    assert r_dense.width == 96 and r_dense.height > 96
+    assert np.asarray(r_dense.rgb).shape == (r_dense.height, 96, 3)
+
+    s_plain = m.slice(z=0.0, width=120, colour="density", legend=False)
+    s_dense = m.slice(z=0.0, width=120, colour="density", legend=True)
+    assert s_dense.width == 120 and s_dense.height > s_plain.height
+
+    cids = sorted(c.id for c in m.cells.values() if not c.imp_zero)[:3]
+    fld = (
+        llevant.Field.cells(m, {cid: float(i + 1) * 10.0 for i, cid in enumerate(cids)}, name="flux")
+        .with_ramp("turbo")
+        .with_bands(4)
+        .with_threshold(5.0, 35.0)
+        .with_out_of_range(below="#112233", above="#abcdef")
+    )
+    assert fld.value(0.0, 0.0, 0.0) is None or isinstance(fld.value(0.0, 0.0, 0.0), float)
+    r_fld = m.render(size=(100, 100), field=fld, legend=True)
+    assert r_fld.height > 100
+
+    csv_p = tmp_path / "cell_vals.csv"
+    csv_p.write_text("cell,score [1]\n" + "".join(f"{cid},{i + 1.0}\n" for i, cid in enumerate(cids)))
+    fld_csv = llevant.Field.read(m, csv_p, run_input=MODELS / "surfaces.i")
+    assert fld_csv.kind == "cells"
+
+    try:
+        r_gpu = m.render(size=(64, 64), gpu=True, colour="density", legend=True)
+    except llevant.LlevantError:
+        pytest.skip("GPU adapter not available")
+    assert r_gpu.ids is not None
+    assert np.asarray(r_gpu.ids).shape == (r_gpu.height, 64)
+    assert len(r_gpu.labels) > 0

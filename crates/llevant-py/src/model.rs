@@ -232,6 +232,7 @@ impl Model {
         ghost: Vec<String>,
         rules: &[String],
         isolate: Option<Query>,
+        see_through_gaps: bool,
     ) -> PyResult<llevant::Visibility> {
         let hiding = Hiding {
             void: !show_void,
@@ -248,6 +249,7 @@ impl Model {
                 .iter()
                 .map(|r| query(r, "ghost"))
                 .collect::<PyResult<_>>()?,
+            see_through: see_through_gaps,
             ..Hiding::none()
         };
         let rules: Vec<&Query> = hiding
@@ -653,6 +655,7 @@ impl Model {
             ghost,
             &[],
             None,
+            false,
         )?;
         let m = &self.inner;
         let h = py.detach(|| m.first_hits(&rays, &vis, None)).map_err(err)?;
@@ -670,7 +673,7 @@ impl Model {
     ///
     /// `materials`: looks for this image only, `{number: spec}` as for
     /// `set_materials`, instead of the model's.
-    #[pyo3(signature = (*, x = None, y = None, z = None, region = None, width = 1000, colour = "cell", outline = true, outline_by = "cell", field = None, level = None, materials = None))]
+    #[pyo3(signature = (*, x = None, y = None, z = None, region = None, width = 1000, colour = "cell", outline = true, outline_by = "cell", field = None, level = None, materials = None, legend = false))]
     #[allow(clippy::too_many_arguments)]
     fn slice(
         &self,
@@ -686,6 +689,7 @@ impl Model {
         field: Option<PyRef<'_, Field>>,
         level: Option<usize>,
         materials: Option<std::collections::BTreeMap<i64, String>>,
+        legend: bool,
     ) -> PyResult<Image> {
         let outline_by = llevant_render::colours::Outlines::from_name(outline_by)
             .ok_or_else(|| invalid("outline_by: \"cell\", \"material\" or \"universe\""))?;
@@ -711,7 +715,7 @@ impl Model {
         let field = field.as_ref().map(|f| f.for_model(m)).transpose()?;
         let img = py.detach(|| {
             m.slice(&s, Depth::from(level))
-                .map(|tr| Image::slice(m.clone(), &looks, field, s, tr, by, outline, level))
+                .map(|tr| Image::slice(m.clone(), &looks, field, s, tr, by, outline, level, legend))
         });
         img.map_err(err)
     }
@@ -723,23 +727,23 @@ impl Model {
     /// extent of the contents), or looks from `eye` at `target` with a
     /// vertical field of view `fov` (degrees). Without `direction`, it
     /// looks along (0.6, 0.7, -0.4), or with `isolate` from where the cells
-    /// show most (as `llevant render --isolate`). `clip=(point, normal)`
-    /// cuts away the half-space the normal points into. Void cells are
-    /// hidden unless `show_void`; `hide`, `hide_universes` and
+    /// show most (as `llevant render --isolate`). `clip` accepts `(point, normal)`
+    /// or a sequence of `(point, normal)` pairs; `wedge` accepts
+    /// `(point, axis, from_deg, to_deg)` or a sequence; `cut_box` keeps
+    /// only inside a box; `remove_box` removes inside one or more boxes.
+    /// Void cells are hidden unless `show_void`; `hide`, `hide_universes` and
     /// `hide_materials` hide more, as in `first_hit`, and so do `hide_rules`
     /// (rules of cells, `"u 20040 & m 5"`). `isolate` (a rule) shows only
     /// its cells, what they hold and the cells holding them. `gpu=True` renders on the GPU (faster,
     /// approximate at edges); the model is uploaded once. Not on WARP, Windows'
     /// software adapter: an error there.
     ///
-    /// `colour`: `cell`, `material`, `universe` or `realistic` (what the
+    /// `colour`: `cell`, `material`, `universe`, `density` or `realistic` (what the
     /// materials look like, see `materials()`; lit physically, the others
     /// flat). `field`: a `Field` of this model drawn over the cells. `level` and `ghost` as
-    /// in `first_hit`: ghosts are drawn as shells over the image.
-    ///
-    /// `materials`: looks for this image only, `{number: spec}` as for
-    /// `set_materials`, instead of the model's.
-    #[pyo3(signature = (*, direction = None, eye = None, target = None, fov = 30.0, size = (1000, 1000), region = None, clip = None, hide = vec![], hide_universes = vec![], hide_materials = vec![], show_void = false, colour = "cell", gpu = false, field = None, level = None, ghost = vec![], hide_rules = vec![], isolate = None, materials = None))]
+    /// in `first_hit`: ghosts are drawn as shells over the image. `legend=True`
+    /// appends a horizontal colourbar when `field` or `colour="density"` is active.
+    #[pyo3(signature = (*, direction = None, eye = None, target = None, fov = 30.0, size = (1000, 1000), region = None, clip = None, wedge = None, cut_box = None, remove_box = None, ortho = None, up = None, hide = vec![], hide_universes = vec![], hide_materials = vec![], show_void = false, colour = "cell", gpu = false, field = None, level = None, ghost = vec![], hide_rules = vec![], isolate = None, materials = None, outline = true, ao = true, see_through_gaps = false, legend = false))]
     #[allow(clippy::too_many_arguments)]
     fn render(
         &self,
@@ -750,7 +754,12 @@ impl Model {
         fov: f64,
         size: (usize, usize),
         region: Option<&Bound<'_, PyAny>>,
-        clip: Option<(Vec3, Vec3)>,
+        clip: Option<&Bound<'_, PyAny>>,
+        wedge: Option<&Bound<'_, PyAny>>,
+        cut_box: Option<&Bound<'_, PyAny>>,
+        remove_box: Option<&Bound<'_, PyAny>>,
+        ortho: Option<f64>,
+        up: Option<&Bound<'_, PyAny>>,
         hide: Vec<i64>,
         hide_universes: Vec<i64>,
         hide_materials: Vec<i64>,
@@ -763,6 +772,10 @@ impl Model {
         hide_rules: Vec<String>,
         isolate: Option<String>,
         materials: Option<std::collections::BTreeMap<i64, String>>,
+        outline: bool,
+        ao: bool,
+        see_through_gaps: bool,
+        legend: bool,
     ) -> PyResult<Image> {
         let (w, h) = size;
         if w == 0 || h == 0 {
@@ -770,6 +783,11 @@ impl Model {
         }
         if !(fov > 0.0 && fov < 180.0) {
             return Err(invalid("fov must be between 0 and 180 degrees"));
+        }
+        if let Some(oh) = ortho {
+            if !(oh > 0.0 && oh.is_finite()) {
+                return Err(invalid("ortho must be positive and finite"));
+            }
         }
         let by = convert::colour(colour)?;
         let isolate = isolate.map(|r| query(&r, "isolate")).transpose()?;
@@ -793,7 +811,9 @@ impl Model {
             ghost,
             &hide_rules,
             isolate,
+            see_through_gaps,
         )?;
+        let up_vec = up.map(|u| vec3(u, "up")).transpose()?;
         let mut cam = match (eye, target) {
             (Some(e), Some(t)) => {
                 if direction.is_some() {
@@ -809,10 +829,10 @@ impl Model {
                 Camera {
                     eye: e,
                     target: t,
-                    up: if dir[2].abs() > 0.99 * d {
-                        [0.0, 1.0, 0.0]
-                    } else {
-                        [0.0, 0.0, 1.0]
+                    up: match up_vec {
+                        Some(u) => u,
+                        None if dir[2].abs() > 0.99 * d => [0.0, 1.0, 0.0],
+                        None => [0.0, 0.0, 1.0],
                     },
                     fov_deg: fov,
                     width: w,
@@ -842,13 +862,25 @@ impl Model {
                 if fov != 30.0 {
                     c.fov_deg = fov;
                 }
+                if let Some(u) = up_vec {
+                    c.up = u;
+                }
                 c
             }
             _ => return Err(invalid("give both `eye` and `target`")),
         };
-        cam.cut = clip.map_or_else(Cutaway::none, |(point, normal)| {
-            Cutaway::plane(Clip { point, normal })
-        });
+        if up_vec.is_some() {
+            let f = llevant::vec3::sub(cam.target, cam.eye);
+            let cr = llevant::vec3::cross(f, cam.up);
+            let cr_n = llevant::vec3::norm(cr);
+            if !(cr_n > 1e-12 && cr_n.is_finite()) {
+                return Err(invalid(
+                    "up must be non-zero and not parallel to the view direction",
+                ));
+            }
+        }
+        cam.ortho = ortho;
+        cam.cut = parse_cutaway(clip, wedge, cut_box, remove_box)?;
         let m = &self.inner;
         let looks = self.looks_or(materials)?;
         let looks = &*looks;
@@ -864,22 +896,25 @@ impl Model {
                 let gm = g.as_ref().expect("uploaded");
                 gm.set_visibility(device, m, &vis)?;
                 let frame = gm.render(device, &cam)?;
-                let mut rgb = render_image(&paint, &frame.probes(), &cam)?;
+                let probes = frame.probes();
+                let mut rgb = render_image(&paint, &probes, &cam)?;
+                finish_post(&mut rgb, &probes, &cam, ao, outline)?;
                 llevant_render::ghost::overlay(&paint, &frame.ghosts, &cam, &mut rgb);
                 Ok::<_, llevant::Error>((frame, rgb))
             });
             let (frame, rgb) = out.map_err(err)?;
-            return Ok(Image::gpu(m.clone(), cam, vis, &frame, rgb));
+            return Ok(Image::gpu(m.clone(), cam, &frame, rgb, by, field, legend));
         }
         let out = py.detach(|| {
             let hits = m.render(&cam, &vis)?;
             let probes = Probe::from_hits(m, &hits);
             let mut rgb = render_image(&paint, &probes, &cam)?;
+            finish_post(&mut rgb, &probes, &cam, ao, outline)?;
             llevant_render::ghost::overlay(&paint, &hits.ghosts, &cam, &mut rgb);
             Ok::<_, llevant::Error>((hits, rgb))
         });
         let (hits, rgb) = out.map_err(err)?;
-        Ok(Image::render(m.clone(), cam, hits, rgb))
+        Ok(Image::render(m.clone(), cam, hits, rgb, by, field, legend))
     }
 
     /// Volumes of everything in `region` (default: the measured extent of
@@ -1187,4 +1222,86 @@ type InstanceBox = (i64, (Xyz, Xyz), bool);
 /// A rule of cells given as argument `what`.
 fn query(s: &str, what: &str) -> PyResult<Query> {
     s.parse().map_err(|e| invalid(format!("{what} `{s}`: {e}")))
+}
+
+fn finish_post(
+    rgb: &mut [u8],
+    probes: &[Probe],
+    cam: &Camera,
+    ao: bool,
+    outline: bool,
+) -> llevant::Result<()> {
+    if outline {
+        llevant_render::shading::apply_outlines(
+            rgb,
+            probes,
+            cam,
+            &llevant_render::shading::Outline3d::default(),
+        )?;
+    }
+    if ao {
+        llevant_render::shading::apply_ssao(
+            rgb,
+            probes,
+            cam,
+            &llevant_render::shading::AmbientOcclusion::default(),
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_cutaway(
+    clip: Option<&Bound<'_, PyAny>>,
+    wedge: Option<&Bound<'_, PyAny>>,
+    cut_box: Option<&Bound<'_, PyAny>>,
+    remove_box: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Cutaway> {
+    let mut out = Cutaway::none();
+    if let Some(c) = clip {
+        let pairs: Vec<(Vec3, Vec3)> = if let Ok(v) = c.extract::<Vec<(Vec3, Vec3)>>() {
+            v
+        } else {
+            vec![c
+                .extract::<(Vec3, Vec3)>()
+                .map_err(|_| invalid("clip: expected (point, normal) or sequence of pairs"))?]
+        };
+        for (point, normal) in pairs {
+            out = out.union(Cutaway::plane(Clip { point, normal }));
+        }
+    }
+    if let Some(w) = wedge {
+        let wedges: Vec<(Vec3, Vec3, f64, f64)> =
+            if let Ok(v) = w.extract::<Vec<(Vec3, Vec3, f64, f64)>>() {
+                v
+            } else {
+                vec![w.extract::<(Vec3, Vec3, f64, f64)>().map_err(|_| {
+                    invalid("wedge: expected (point, axis, from_deg, to_deg) or sequence")
+                })?]
+            };
+        for (point, axis, from_deg, to_deg) in wedges {
+            let zero = if axis[1].abs() + axis[2].abs() == 0.0 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            out = out.union(Cutaway::wedge(point, axis, zero, from_deg, to_deg));
+        }
+    }
+    if let Some(b) = cut_box {
+        out = out.union(Cutaway::keep_box(&convert::region(b)?));
+    }
+    if let Some(rb) = remove_box {
+        let boxes: Vec<Aabb> = if let Ok(b) = convert::region(rb) {
+            vec![b]
+        } else {
+            rb.try_iter()
+                .map_err(|_| invalid("remove_box: expected a box or sequence of boxes"))?
+                .map(|item| convert::region(&item?))
+                .collect::<PyResult<_>>()?
+        };
+        for b in boxes {
+            out = out.union(Cutaway::remove_box(&b));
+        }
+    }
+    Ok(out)
 }

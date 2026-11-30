@@ -419,8 +419,8 @@ number not ending in 4). Its cards (`FC`, `FMESH`, `TRn`) are copied or saved, e
 mesh's at once with each `TRn` once. Meshes are undoable and saved with the view.
 
 At the right of the menu bar's row: search (the palette), Undo, Redo, the theme
-(one button, turning dark, the default, to light, to as the system and back) and
-the keys window. The status bar says what is under the cursor (its coordinates and
+selector (presets **Midnight**, **Daylight**, **Nordic**, **Warm Graphite**,
+**High Contrast**, and **System**) and the keys window. The status bar says what is under the cursor (its coordinates and
 cell), the selection, the jobs running, the search structures being built (a model
 is shown before they are; views are slower until then) and the message of the
 moment, then what the active tool does. A message is shown while it matters: news of

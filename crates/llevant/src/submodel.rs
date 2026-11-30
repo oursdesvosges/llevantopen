@@ -210,6 +210,7 @@ impl Model {
                 bbox: Aabb::INFINITE,
                 fill,
                 imp_zero: c.imp_zero,
+                temperature_k: c.temperature_k,
                 unsupported: c.unsupported.clone(),
             });
         }
@@ -253,6 +254,9 @@ impl Model {
             lattices,
             cell_index,
             materials: self.materials.clone(),
+            material_sab: self.material_sab.clone(),
+            surface_boundaries: self.surface_boundaries.clone(),
+            source_format: self.source_format,
             tolerance: self.tolerance,
             world: Aabb::EMPTY,
             cut: None,
@@ -331,6 +335,7 @@ impl Model {
             bbox: Aabb::INFINITE,
             fill: None,
             imp_zero: true,
+            temperature_k: None,
             unsupported: None,
         });
         self.units[0].cells.push(idx);

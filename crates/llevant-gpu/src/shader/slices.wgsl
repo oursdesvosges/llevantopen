@@ -81,6 +81,8 @@ fn trace_begin(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) {
 // Trace on until the ray ends (its hit written for ray `i`: true) or has
 // walked to `work_end` words (false: paused, to resume with `trace_load`).
 fn trace_run(i: u32, d: vec3<f32>, work_end: u32) -> bool {
+    var done = false;
+    var paused = false;
     for (; r_step < P.max_steps; r_step++) {
         if g_work >= P.max_work {
             break;
@@ -90,7 +92,8 @@ fn trace_run(i: u32, d: vec3<f32>, work_end: u32) -> bool {
             n_step_start = g_work;
         }
         if g_work >= work_end {
-            return false;
+            paused = true;
+            break;
         }
         // A step costs a word even when it walks none.
         g_work += 1u;
@@ -132,7 +135,8 @@ fn trace_run(i: u32, d: vec3<f32>, work_end: u32) -> bool {
         }
         if loc.status != ST_HIDDEN && !veiled {
             write_hit(i, r_tc, loc.status, loc.depth, r_step, r_hl, r_hs, d);
-            return true;
+            done = true;
+            break;
         }
         let t = r_t;
         let tmax = g_tmax;
@@ -178,7 +182,8 @@ fn trace_run(i: u32, d: vec3<f32>, work_end: u32) -> bool {
         }
         if best >= tmax {
             write_hit(i, tmax, ST_MISS, 0u, r_step, 0u, NONE, d);
-            return true;
+            done = true;
+            break;
         }
         // The surface crossed: of coincident ones, the highest level's.
         let eps = P.eps_abs + P.eps_rel * abs(best);
@@ -213,7 +218,12 @@ fn trace_run(i: u32, d: vec3<f32>, work_end: u32) -> bool {
             }
         }
     }
-    write_hit(i, r_t, ST_STEPS, 0u, r_step, 0u, NONE, d);
+    if paused {
+        return false;
+    }
+    if !done {
+        write_hit(i, r_t, ST_STEPS, 0u, r_step, 0u, NONE, d);
+    }
     return true;
 }
 

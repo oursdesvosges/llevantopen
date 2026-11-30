@@ -407,6 +407,14 @@ impl ViewerApp {
         if to.is_none() && !self.edits.unsaved() {
             return;
         }
+        if to.is_none() && (!source.is_native_mcnp() || self.path.is_dir()) {
+            if let Some(d) = &mut self.doc {
+                d.messages.warn(
+                    "Translated non-MCNP or directory inputs cannot be overwritten in place; use File -> Save input as…",
+                );
+            }
+            return;
+        }
         let path = to.unwrap_or_else(|| self.path.clone());
         let to = path.clone();
         let task = Task::run("save input", Some(ctx.clone()), move |_| {
@@ -417,12 +425,18 @@ impl ViewerApp {
 
     /// A file to save the input as, picked in a dialog (beside it).
     pub(super) fn pick_save_as(&self) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new().set_title("Save the input as");
+        let mut d = rfd::FileDialog::new().set_title("Save the input as MCNP");
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             d = d.set_directory(dir);
         }
         if let Some(name) = self.path.file_name() {
-            d = d.set_file_name(name.to_string_lossy());
+            let native = self.source.as_ref().is_none_or(|s| s.is_native_mcnp());
+            if native && !self.path.is_dir() {
+                d = d.set_file_name(name.to_string_lossy());
+            } else {
+                let stem = self.path.file_stem().unwrap_or(name).to_string_lossy();
+                d = d.set_file_name(format!("{stem}.mcnp.i"));
+            }
         }
         d.save_file()
     }

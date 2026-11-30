@@ -90,9 +90,10 @@ pub fn is_warp(info: &wgpu::AdapterInfo) -> bool {
     info.backend == wgpu::Backend::Dx12 && info.device_type == wgpu::DeviceType::Cpu
 }
 
-/// How much to prefer an adapter (lower first): its kind, then its
-/// backend.
-pub fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
+/// How much to prefer an adapter (lower first): non-GLES backend first,
+/// then its kind, then backend preference.
+pub fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, u8, u8) {
+    let gl = u8::from(info.backend == wgpu::Backend::Gl);
     let kind = match info.device_type {
         wgpu::DeviceType::DiscreteGpu => 0,
         wgpu::DeviceType::IntegratedGpu => 1,
@@ -104,7 +105,7 @@ pub fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
         wgpu::Backend::Dx12 => 1,
         _ => 2,
     };
-    (kind, backend)
+    (gl, kind, backend)
 }
 
 /// A storage buffer of `words` for a shader to write and be read back.

@@ -9,31 +9,37 @@ struct Located {
 // state.
 fn locate(start_level: u32, t: f32) -> Located {
     var l = start_level;
+    var res = Located(ST_TOO_DEEP, l);
     loop {
         if l >= MAXL {
-            return Located(ST_TOO_DEEP, l);
+            res = Located(ST_TOO_DEEP, l);
+            break;
         }
         let o = lv_o[l];
         let p = o + t * lv_d[l];
         let r = find_cell(lv_unit[l], p);
         if r == NONE {
             lv_cell[l] = NONE;
-            return Located(ST_GAP, l + 1u);
+            res = Located(ST_GAP, l + 1u);
+            break;
         }
         if (r & PROBLEM) != 0u {
             lv_cell[l] = r & ~PROBLEM;
-            return Located(ST_PROBLEM, l + 1u);
+            res = Located(ST_PROBLEM, l + 1u);
+            break;
         }
         lv_cell[l] = r;
         if !visible(r) {
-            return Located(ST_HIDDEN, l + 1u);
+            res = Located(ST_HIDDEN, l + 1u);
+            break;
         }
         let fill = word(cell_base(r) + 8u);
         // At the level shown, a filled cell is a cell (a lattice cell
         // keeps its elements).
         let last = l == vis[P.vis_flags];
         if fill == NONE || (last && (fill & FILL_LATTICE) == 0u) {
-            return Located(solid(r, l), l + 1u);
+            res = Located(solid(r, l), l + 1u);
+            break;
         }
         var tgt = fill;
         var oe = o;
@@ -46,10 +52,12 @@ fn locate(start_level: u32, t: f32) -> Located {
             lv_ix[l] = ix;
             let el = lat_element(lb, ix);
             if el == NONE {
-                return Located(ST_GAP, l + 1u);
+                res = Located(ST_GAP, l + 1u);
+                break;
             }
             if el == ELEMENT_OWN || last {
-                return Located(solid(r, l), l + 1u);
+                res = Located(solid(r, l), l + 1u);
+                break;
             }
             oe = o - lat_shift(lb, ix);
             tgt = el;
@@ -75,7 +83,7 @@ fn locate(start_level: u32, t: f32) -> Located {
         lv_inst[l + 1u] = inst;
         l += 1u;
     }
-    return Located(ST_TOO_DEEP, l);
+    return res;
 }
 
 // First crossing after `t` of the surfaces of level `l`'s cell, skipping
@@ -107,6 +115,8 @@ fn cell_exit(l: u32, t: f32) -> vec3<u32> {
     // exit is that leaf's face and the ray relocates there; in the first
     // leaf, or after `MAX_LEAVES` leaves, the whole program from there on.
     var walk_end = t;
+    var early = vec3<u32>(0u);
+    var has_early = false;
     if USE_RESIDUALS && use_boxes && word(ub + 17u) != NONE {
         let glo = mv3(ub + 6u);
         let ghi = mv3(ub + 9u);
@@ -132,7 +142,9 @@ fn cell_exit(l: u32, t: f32) -> vec3<u32> {
                     whole = true;
                     break;
                 }
-                return vec3<u32>(bitcast<u32>(cur), NONE, 0u);
+                early = vec3<u32>(bitcast<u32>(cur), NONE, 0u);
+                has_early = true;
+                break;
             }
             g_work += 1u;
             // Rounding can put the point on (or just past) the leaf's far
@@ -144,18 +156,25 @@ fn cell_exit(l: u32, t: f32) -> vec3<u32> {
                     pr, pr + prog_len(pr), word(cb + 12u), o, d, inv, cur,
                     lim + P.eps_abs + P.eps_rel * abs(lim), use_boxes);
                 if e.y != NONE {
-                    return e;
+                    early = e;
+                    has_early = true;
+                    break;
                 }
             }
             if le >= box_exit {
-                return vec3<u32>(bitcast<u32>(box_exit), NONE, 0u);
+                early = vec3<u32>(bitcast<u32>(box_exit), NONE, 0u);
+                has_early = true;
+                break;
             }
             cur = le;
             probe = le + P.eps_abs + P.eps_rel * abs(le);
         }
-        if !whole {
+        if !has_early && !whole {
             walk_end = cur;
         }
+    }
+    if has_early {
+        return early;
     }
     let e = program_exit(
         word(cb + 6u), word(cb + 6u) + word(cb + 7u), word(cb + 12u), o, d, inv, walk_end,

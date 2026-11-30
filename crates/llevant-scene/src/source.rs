@@ -100,6 +100,7 @@ pub struct Source {
     tree: RwLock<migjorn::Model>,
     /// The line of each card (by slot), as of the last edit.
     lines: RwLock<CardLines>,
+    native_mcnp: bool,
 }
 
 /// The line of every card, by slot: what [`migjorn::Model::line_of`] gives,
@@ -142,8 +143,29 @@ impl std::fmt::Debug for Source {
 impl Source {
     /// Read the input at `path` (supports MCNP, OpenMC XML, TRIPOLI-4, and DRAGON5 inputs).
     pub fn load(path: impl AsRef<Path>) -> Result<Source> {
-        let bytes = llevant::read_input_bytes(path.as_ref())?;
-        Ok(Source::from_str(&String::from_utf8_lossy(&bytes)))
+        let p = path.as_ref();
+        if p.is_dir() {
+            let bytes = llevant::read_input_bytes(p)?;
+            let mut src =
+                Source::from_tree(migjorn::Model::parse(&String::from_utf8_lossy(&bytes)));
+            src.native_mcnp = false;
+            return Ok(src);
+        }
+        let raw = std::fs::read(p).map_err(|source| llevant::Error::Io {
+            path: p.to_path_buf(),
+            source,
+        })?;
+        match llevant::translate_input_bytes(&raw)? {
+            std::borrow::Cow::Owned(bytes) => {
+                let mut src =
+                    Source::from_tree(migjorn::Model::parse(&String::from_utf8_lossy(&bytes)));
+                src.native_mcnp = false;
+                Ok(src)
+            }
+            std::borrow::Cow::Borrowed(_) => Ok(Source::from_tree(migjorn::Model::parse(
+                &String::from_utf8_lossy(&raw),
+            ))),
+        }
     }
 
     /// The cards of input text (MCNP, OpenMC XML, TRIPOLI-4, or DRAGON5).
@@ -151,7 +173,10 @@ impl Source {
     pub fn from_str(text: &str) -> Source {
         match llevant::translate_input_bytes(text.as_bytes()) {
             Ok(std::borrow::Cow::Owned(bytes)) => {
-                Source::from_tree(migjorn::Model::parse(&String::from_utf8_lossy(&bytes)))
+                let mut src =
+                    Source::from_tree(migjorn::Model::parse(&String::from_utf8_lossy(&bytes)));
+                src.native_mcnp = false;
+                src
             }
             _ => Source::from_tree(migjorn::Model::parse(text)),
         }
@@ -163,7 +188,13 @@ impl Source {
         Source {
             tree: RwLock::new(tree),
             lines: RwLock::new(lines),
+            native_mcnp: true,
         }
+    }
+
+    /// Whether the input was originally native MCNP text (safe to save back in place).
+    pub fn is_native_mcnp(&self) -> bool {
+        self.native_mcnp
     }
 
     /// The tree as it is now (to compile, or to read other cards of),

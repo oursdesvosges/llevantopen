@@ -7,7 +7,7 @@ use llevant::{Aabb, Axis, Depth, Slice};
 use llevant_render::colours::{self, ColourBy, Outlines, Paint};
 use llevant_render::png::write_png;
 
-use crate::args::{LookArgs, Open};
+use crate::args::{LookArgs, Open, OutFormat};
 use crate::common::{err, load};
 
 #[derive(clap::Args)]
@@ -34,6 +34,9 @@ pub(crate) struct PlotsArgs {
     outlines: bool,
     #[command(flatten)]
     looks: LookArgs,
+    /// Output format: text (default) or JSON summary.
+    #[arg(long, value_enum, default_value = "text")]
+    pub(crate) format: OutFormat,
 }
 
 impl PlotsArgs {
@@ -46,6 +49,7 @@ impl PlotsArgs {
             ids,
             outlines,
             looks,
+            format,
         } = self;
         let mut plots = llevant_openmc::read_openmc_plots(&model, plots_xml.as_deref())
             .map_err(|e| e.to_string())?;
@@ -60,12 +64,15 @@ impl PlotsArgs {
         let looks = looks.looks(&m)?;
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
 
-        let mut rendered = 0usize;
+        let mut written = Vec::new();
         for p in &plots {
             if p.plot_type != "slice" {
-                eprintln!(
-                    "skipping plot {}: type `{}` is not a 2D slice",
-                    p.id, p.plot_type
+                open.log(
+                    "plots",
+                    &format!(
+                        "skipping plot {}: type `{}` is not a 2D slice",
+                        p.id, p.plot_type
+                    ),
                 );
                 continue;
             }
@@ -138,19 +145,33 @@ impl PlotsArgs {
             };
             let out_path = out_dir.join(&file_name);
             write_png(&out_path, s.nx, s.ny, &rgb)?;
-            eprintln!(
-                "wrote {} ({}×{}, plot {} `{}` in {:.0} ms)",
-                out_path.display(),
-                s.nx,
-                s.ny,
-                p.id,
-                p.basis,
-                1e3 * t.elapsed().as_secs_f64()
+            let elapsed_ms = 1e3 * t.elapsed().as_secs_f64();
+            open.log(
+                "write",
+                &format!(
+                    "wrote {} ({}×{}, plot {} `{}` in {:.0} ms)",
+                    out_path.display(),
+                    s.nx,
+                    s.ny,
+                    p.id,
+                    p.basis,
+                    elapsed_ms
+                ),
             );
-            rendered += 1;
+            written.push(serde_json::json!({
+                "id": p.id,
+                "basis": p.basis,
+                "output": out_path.display().to_string(),
+                "width": s.nx,
+                "height": s.ny,
+                "elapsed_ms": elapsed_ms,
+            }));
         }
-        if rendered == 0 {
+        if written.is_empty() {
             return Err("no slice plots were rendered".into());
+        }
+        if format == OutFormat::Json {
+            println!("{}", serde_json::json!({ "plots": written }));
         }
         Ok(0)
     }
