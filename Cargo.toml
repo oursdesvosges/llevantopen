@@ -7,7 +7,7 @@ members = ["crates/llevant", "crates/llevant-scene", "crates/llevant-render", "c
 default-members = ["crates/llevant-cad", "crates/llevant-openmc", "crates/llevant-tripoli", "crates/llevant-dragon", "crates/llevant", "crates/llevant-scene", "crates/llevant-render", "crates/llevant-cli"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 license = "EUPL-1.2"
@@ -23,16 +23,16 @@ aci-tallies-geom = { version = "0.1.0", default-features = false }
 blake3 = "1.8"
 flate2 = "1"
 # The workspace's own crates: published together, at the workspace's version.
-llevant = { version = "0.2.0", path = "crates/llevant" }
-llevant-cad = { version = "0.2.0", path = "crates/llevant-cad" }
-llevant-cli = { version = "0.2.0", path = "crates/llevant-cli" }
-llevant-dragon = { version = "0.2.0", path = "crates/llevant-dragon" }
-llevant-gpu = { version = "0.2.0", path = "crates/llevant-gpu" }
-llevant-openmc = { version = "0.2.0", path = "crates/llevant-openmc" }
-llevant-render = { version = "0.2.0", path = "crates/llevant-render" }
-llevant-scene = { version = "0.2.0", path = "crates/llevant-scene" }
-llevant-tripoli = { version = "0.2.0", path = "crates/llevant-tripoli" }
-llevant-viewer = { version = "0.2.0", path = "crates/llevant-viewer" }
+llevant = { version = "0.3.0", path = "crates/llevant" }
+llevant-cad = { version = "0.3.0", path = "crates/llevant-cad" }
+llevant-cli = { version = "0.3.0", path = "crates/llevant-cli" }
+llevant-dragon = { version = "0.3.0", path = "crates/llevant-dragon" }
+llevant-gpu = { version = "0.3.0", path = "crates/llevant-gpu" }
+llevant-openmc = { version = "0.3.0", path = "crates/llevant-openmc" }
+llevant-render = { version = "0.3.0", path = "crates/llevant-render" }
+llevant-scene = { version = "0.3.0", path = "crates/llevant-scene" }
+llevant-tripoli = { version = "0.3.0", path = "crates/llevant-tripoli" }
+llevant-viewer = { version = "0.3.0", path = "crates/llevant-viewer" }
 log = "0.4"
 # Label rules search all labels as one buffer (llevant-scene).
 memchr = "2"

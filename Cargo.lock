@@ -2051,7 +2051,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llevant"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bitcode",
  "blake3",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "llevant-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "llevant",
@@ -2086,14 +2086,14 @@ dependencies = [
 
 [[package]]
 name = "llevant-cad"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "llevant-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "env_logger",
@@ -2110,11 +2110,11 @@ dependencies = [
 
 [[package]]
 name = "llevant-dragon"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "llevant-gpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "llevant",
@@ -2126,11 +2126,11 @@ dependencies = [
 
 [[package]]
 name = "llevant-openmc"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "llevant-py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aci-tallies-geom",
  "llevant",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "llevant-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "aci-tallies-geom",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "llevant-scene"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aci-tallies",
  "aci-tallies-geom",
@@ -2178,11 +2178,11 @@ dependencies = [
 
 [[package]]
 name = "llevant-tripoli"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "llevant-viewer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aci-tallies-geom",
  "bytemuck",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "mcnp-oracle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "llevant",
  "migjorn",
