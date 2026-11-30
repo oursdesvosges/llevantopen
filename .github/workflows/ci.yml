@@ -31,7 +31,7 @@ jobs:
       # engine alone is built without it.
       - run: cargo clippy -p llevant --all-targets -- -D warnings
       # What docs.rs shows: no broken or private links.
-      - run: cargo doc --no-deps --lib -p llevant -p llevant-openmc -p llevant-tripoli -p llevant-dragon -p llevant-scene -p llevant-render -p llevant-gpu -p llevant-viewer -p llevant-cli
+      - run: cargo doc --no-deps --lib -p llevant -p llevant-cad -p llevant-openmc -p llevant-tripoli -p llevant-dragon -p llevant-scene -p llevant-render -p llevant-gpu -p llevant-viewer -p llevant-cli
         env:
           RUSTDOCFLAGS: "-D warnings"
 

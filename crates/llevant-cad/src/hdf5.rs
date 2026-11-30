@@ -675,7 +675,7 @@ impl<'a> Hdf5File<'a> {
         let ver = p[0];
         let class = p[1];
         match (ver, class) {
-            (1 | 2, 0) | (3 | 4, 0) => {
+            (1 | 2, 0) | (3..=5, 0) => {
                 let size = u16::from_le_bytes([p[2], p[3]]) as usize;
                 let data = p
                     .get(4..4 + size)
@@ -688,7 +688,7 @@ impl<'a> Hdf5File<'a> {
                 let addr = self.read_off(p, 2)?;
                 Ok(Layout::Contiguous { addr, size: 0 })
             }
-            (3 | 4, 1) => {
+            (3..=5, 1) => {
                 let addr = self.read_off(p, 2)?;
                 let size = self.read_len(p, 2 + self.off_size)? as usize;
                 Ok(Layout::Contiguous { addr, size })
@@ -713,7 +713,7 @@ impl<'a> Hdf5File<'a> {
                     btree_addr,
                 })
             }
-            (4, 2) => {
+            (4 | 5, 2) => {
                 let flags = *p.get(2).ok_or_else(|| err("truncated v4 chunk flags"))?;
                 let ndims = *p.get(3).ok_or_else(|| err("truncated v4 chunk ndims"))? as usize;
                 let dim_enc = *p.get(4).ok_or_else(|| err("truncated v4 chunk dim enc"))? as usize;
@@ -1236,9 +1236,9 @@ impl<'a> Hdf5File<'a> {
                         }
                     }
                     5 => {
-                        // B-tree v2 (`BTHD`) type 10 / 11
+                        // B-tree v2 (`BTHD`) type 10 / 11: 4B node_size + 1B split + 1B merge + off_size addr
                         let _node_sz = tail.first();
-                        let bthd_addr = self.read_off(tail, 2)?;
+                        let bthd_addr = self.read_off(tail, 6)?;
                         let recs = self.collect_btree_v2_records(bthd_addr)?;
                         for rec in recs {
                             let addr = self.read_off(&rec, 0)?;
@@ -1816,5 +1816,72 @@ fn decode_u64(dt: &Datatype, bytes: &[u8]) -> Result<Vec<u64>, CadError> {
             Ok(out)
         }
         other => Err(err(format!("expected unsigned int dataset, got {other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_file() -> Hdf5File<'static> {
+        Hdf5File {
+            bytes: &[],
+            off_size: 8,
+            len_size: 8,
+            base_addr: 0,
+            root_addr: 0,
+        }
+    }
+
+    #[test]
+    fn parse_layout_accepts_hdf5_v5_compact_contiguous_and_chunked() {
+        let h5 = dummy_file();
+
+        // Compact v5
+        let compact = [5u8, 0, 4, 0, 1, 2, 3, 4];
+        match h5.parse_layout(&compact).unwrap() {
+            Layout::Compact { data } => assert_eq!(data, vec![1, 2, 3, 4]),
+            other => panic!("unexpected layout: {other:?}"),
+        }
+
+        // Contiguous v5
+        let mut contig = vec![5u8, 1];
+        contig.extend_from_slice(&0x1234u64.to_le_bytes());
+        contig.extend_from_slice(&512u64.to_le_bytes());
+        match h5.parse_layout(&contig).unwrap() {
+            Layout::Contiguous { addr, size } => {
+                assert_eq!(addr, 0x1234);
+                assert_eq!(size, 512);
+            }
+            other => panic!("unexpected layout: {other:?}"),
+        }
+
+        // Chunked v5 with single-chunk filtered index (flags = 0x02, idx_type = 1)
+        let mut chunked = vec![
+            5u8, 2,    // ver=5, class=2 (chunked)
+            0x02, // flags: SINGLE_INDEX_WITH_FILTER
+            2,    // ndims
+            2,    // 2 bytes per encoded dim
+        ];
+        chunked.extend_from_slice(&12u16.to_le_bytes());
+        chunked.extend_from_slice(&3u16.to_le_bytes());
+        chunked.push(1); // idx_type = 1 (single chunk)
+        chunked.extend_from_slice(&99u64.to_le_bytes()); // filtered bytes (len_size)
+        chunked.extend_from_slice(&0u32.to_le_bytes()); // filter mask
+        chunked.extend_from_slice(&0x5678u64.to_le_bytes()); // chunk addr
+        match h5.parse_layout(&chunked).unwrap() {
+            Layout::ChunkedV4 {
+                flags,
+                chunk_dims,
+                idx_type,
+                tail,
+            } => {
+                assert_eq!(flags, 0x02);
+                assert_eq!(chunk_dims, vec![12, 3]);
+                assert_eq!(idx_type, 1);
+                assert_eq!(tail.len(), 20);
+            }
+            other => panic!("unexpected layout: {other:?}"),
+        }
     }
 }

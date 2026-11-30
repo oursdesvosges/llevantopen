@@ -146,7 +146,7 @@ fn _dragon_to_mcnp(py: Python<'_>, text: &str) -> PyResult<String> {
     samples = 50_000,
     seed = 1,
     h = None,
-    probes = llevant::DEFAULT_PROBES,
+    probes = 12,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn _diff_models(

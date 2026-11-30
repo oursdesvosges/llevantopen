@@ -27,7 +27,7 @@ pub struct WatertightReport {
 
 /// Closed (or nearly closed) triangle-mesh boundary representation with outward normals.
 ///
-/// Follows llevant's surface convention: inside is [`Side::Neg`] (`-id`), outside is [`Side::Pos`] (`+id`).
+/// Follows llevant's surface convention: inside is `Side::Neg` (`-id`), outside is `Side::Pos` (`+id`).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MeshSolid {
     pub vertices: Vec<Vec3>,
