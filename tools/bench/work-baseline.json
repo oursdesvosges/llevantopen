@@ -45,8 +45,8 @@
         },
         {
           "candidates": 12372,
-          "midpoints": 12754,
-          "surface_evals": 48460,
+          "midpoints": 12766,
+          "surface_evals": 48508,
           "surfaces_crossed": 23892,
           "visits": 6612
         },
